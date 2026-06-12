@@ -332,3 +332,54 @@ class TestRenderedPrompt:
         rp = RenderedPrompt(system="s", user="u")
         with pytest.raises(AttributeError):
             rp.system = "modified"  # type: ignore[misc]
+
+
+# ──────────────────────────────────────────────────────────────────────
+# `prompts.extra_prompts`: inline vs file values
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestExtraPromptsInlineVsFile:
+    """`_load_extras` must not crash on long / multi-line inline values.
+
+    The bug: `Path(value).exists()` raises ``OSError: File name too long``
+    on Linux when value is longer than NAME_MAX (255 bytes) — the kernel
+    refuses the path-component before the Python-level "does this exist"
+    check can return False. Seen as a crash during stage-1 init when pre-seeding stages with long scope text.
+    """
+
+    def test_long_inline_value_does_not_crash(self) -> None:
+        from researchclaw.prompts import PromptManager
+        long_text = "## Pre-seeded scope\n" + "x" * 2000
+        pm = PromptManager(extra_prompts={"experiment_design": long_text})
+        assert pm.extra_prompts()["experiment_design"].startswith("## Pre-seeded")
+
+    def test_multiline_inline_value_treated_as_text(self) -> None:
+        from researchclaw.prompts import PromptManager
+        body = "line 1\nline 2\nline 3"
+        pm = PromptManager(extra_prompts={"experiment_design": body})
+        assert pm.extra_prompts()["experiment_design"] == body
+
+    def test_short_inline_value_still_works(self) -> None:
+        from researchclaw.prompts import PromptManager
+        pm = PromptManager(extra_prompts={"experiment_design": "Use Adam optimizer."})
+        assert pm.extra_prompts()["experiment_design"] == "Use Adam optimizer."
+
+    def test_existing_short_file_path_is_read(self, tmp_path) -> None:
+        from researchclaw.prompts import PromptManager
+        f = tmp_path / "guidance.md"
+        f.write_text("file-loaded guidance body", encoding="utf-8")
+        pm = PromptManager(extra_prompts={"experiment_design": str(f)})
+        assert pm.extra_prompts()["experiment_design"] == "file-loaded guidance body"
+
+    def test_nonexistent_short_path_treated_as_inline(self, tmp_path) -> None:
+        """A short string that LOOKS like a path but doesn't exist must be
+        used verbatim as inline text, not silently dropped."""
+        from researchclaw.prompts import PromptManager
+        pm = PromptManager(extra_prompts={
+            "experiment_design": "/nonexistent/path/that/does/not.txt",
+        })
+        assert (
+            pm.extra_prompts()["experiment_design"]
+            == "/nonexistent/path/that/does/not.txt"
+        )

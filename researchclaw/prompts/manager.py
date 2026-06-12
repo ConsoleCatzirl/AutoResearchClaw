@@ -200,8 +200,27 @@ class PromptManager:
             text = str(value).strip()
             if not text:
                 continue
-            candidate = Path(text).expanduser()
-            if candidate.exists() and candidate.is_file():
+            # Fast-path inline detection: a multi-line value or one longer
+            # than NAME_MAX (255 bytes on Linux/Darwin) CANNOT be a real
+            # path. Skip the filesystem probe — `Path(value).exists()` on a
+            # long string raises OSError: File name too long instead of
+            # returning False, crashing PromptManager construction.
+            if "\n" in text or len(text) > 240:
+                self._extras[stage] = text
+                logger.info(
+                    "Loaded extra prompt for stage %r (%d chars, inline)",
+                    stage, len(text),
+                )
+                continue
+            try:
+                candidate = Path(text).expanduser()
+                is_file = candidate.is_file()
+            except OSError:
+                # Defense-in-depth: even short strings can hit OSError if
+                # they contain NUL bytes or other oddities. Treat as inline.
+                is_file = False
+                candidate = None
+            if candidate is not None and is_file:
                 try:
                     text = candidate.read_text(encoding="utf-8").strip()
                 except OSError as exc:
