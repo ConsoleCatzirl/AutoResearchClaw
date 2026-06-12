@@ -662,3 +662,268 @@ class TestPromptsIntegration:
         assert "review" in sp.system.lower()
         assert "reward" in sp.user
         assert "APPROVE" in sp.user or "REVISE" in sp.user
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Phase 1 blueprint response capture
+# ──────────────────────────────────────────────────────────────────────
+
+
+def _minimal_blueprint_yaml() -> str:
+    """Minimal blueprint that passes _is_valid_blueprint (>=2 files w/ order)."""
+    return (
+        "```yaml\n"
+        "files:\n"
+        "  - name: config.py\n"
+        "    generation_order: 1\n"
+        "    purpose: Hyperparameters\n"
+        "  - name: main.py\n"
+        "    generation_order: 2\n"
+        "    purpose: Entry point\n"
+        "```\n"
+    )
+
+
+class TestBlueprintResponseCapture:
+    """Phase 1 writes raw + meta artifacts so silent fallbacks are
+    diagnosable. Mirrors the stage-3/stage-5 instrumentation pattern."""
+
+    def _make_agent(
+        self, pm: PromptManager, stage_dir: Path, *, content: str
+    ) -> CodeAgent:
+        cfg = CodeAgentConfig(
+            architecture_planning=True,
+            sequential_generation=False,
+            tree_search_enabled=False,
+            hard_validation=False,
+            exec_fix_max_iterations=0,
+            review_max_rounds=0,
+        )
+        llm = FakeLLM(responses=[
+            content,                                    # blueprint
+            '```filename:main.py\nprint("ok")\n```',    # codegen
+        ])
+        return CodeAgent(
+            llm=llm, prompts=pm, config=cfg, stage_dir=stage_dir,
+            sandbox_factory=None,
+        )
+
+    def test_raw_response_persisted_verbatim(
+        self, pm: PromptManager, stage_dir: Path
+    ) -> None:
+        agent = self._make_agent(
+            pm, stage_dir, content=_minimal_blueprint_yaml(),
+        )
+        _ = agent.generate(topic="t", exp_plan="p", metric="m", pkg_hint="")
+        raw = (stage_dir / "blueprint_response.raw.txt").read_text(encoding="utf-8")
+        assert raw == _minimal_blueprint_yaml()
+
+    def test_meta_records_clean_parse(
+        self, pm: PromptManager, stage_dir: Path
+    ) -> None:
+        agent = self._make_agent(
+            pm, stage_dir, content=_minimal_blueprint_yaml(),
+        )
+        _ = agent.generate(topic="t", exp_plan="p", metric="m", pkg_hint="")
+        meta = json.loads(
+            (stage_dir / "blueprint_response.meta.json").read_text(encoding="utf-8")
+        )
+        assert meta["yaml_fence_matched"] is True
+        assert meta["blueprint_parsed"] is True
+        assert meta["blueprint_n_files"] == 2
+        assert meta["max_tokens_requested"] == 32768
+
+    def test_meta_records_truncation_when_fence_missing(
+        self, pm: PromptManager, stage_dir: Path
+    ) -> None:
+        """Real-world failure: response got truncated mid-spec, closing ```
+        never emitted. fence_matched should be False, blueprint_parsed False."""
+        truncated = "```yaml\nfiles:\n  - name: config.py\n    purpose: cut off mid-"
+        agent = self._make_agent(pm, stage_dir, content=truncated)
+        _ = agent.generate(topic="t", exp_plan="p", metric="m", pkg_hint="")
+        meta = json.loads(
+            (stage_dir / "blueprint_response.meta.json").read_text(encoding="utf-8")
+        )
+        assert meta["yaml_fence_matched"] is False
+        assert meta["blueprint_parsed"] is False
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Phase 4 review: regression rejection + verdict surfacing
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestPhase4RegressionRejection:
+    """The review loop must reject reviewer "fixes" that introduce more
+    hard-validation criticals than the prior files had.
+
+    Reproduces the failure mode from rc-20260612-004648-70c96c where the
+    reviewer asked for changes, the LLM "fixed" by rewriting the wrong
+    file (main.py instead of data.py), and the regression was silently
+    accepted because the loop trusted the LLM output."""
+
+    def test_final_verdict_revise_is_surfaced(
+        self, pm: PromptManager, stage_dir: Path
+    ) -> None:
+        cfg = CodeAgentConfig(
+            architecture_planning=False,
+            sequential_generation=False,
+            tree_search_enabled=False,
+            hard_validation=False,
+            exec_fix_max_iterations=0,
+            review_max_rounds=2,
+        )
+        # Good initial code, reviewer says REVISE both rounds, "fix" emits
+        # the same content (no regression).
+        code = '```filename:main.py\nif __name__ == "__main__":\n    print("hi")\n```'
+        revise = json.dumps({
+            "verdict": "REVISE", "score": 5, "critical_issues": ["fake"],
+        })
+        llm = FakeLLM(responses=[code, revise, code, revise, code])
+        agent = CodeAgent(
+            llm=llm, prompts=pm, config=cfg, stage_dir=stage_dir,
+            sandbox_factory=None,
+        )
+        result = agent.generate(topic="t", exp_plan="p", metric="m", pkg_hint="")
+        assert result.final_review_verdict == "REVISE"
+        assert result.review_rounds == 2
+
+    def test_final_verdict_approve_is_surfaced(
+        self, pm: PromptManager, stage_dir: Path
+    ) -> None:
+        cfg = CodeAgentConfig(
+            architecture_planning=False,
+            sequential_generation=False,
+            tree_search_enabled=False,
+            hard_validation=False,
+            exec_fix_max_iterations=0,
+            review_max_rounds=2,
+        )
+        code = '```filename:main.py\nif __name__ == "__main__":\n    print("hi")\n```'
+        approve = json.dumps({
+            "verdict": "APPROVE", "score": 9, "critical_issues": [],
+        })
+        llm = FakeLLM(responses=[code, approve])
+        agent = CodeAgent(
+            llm=llm, prompts=pm, config=cfg, stage_dir=stage_dir,
+            sandbox_factory=None,
+        )
+        result = agent.generate(topic="t", exp_plan="p", metric="m", pkg_hint="")
+        assert result.final_review_verdict == "APPROVE"
+
+    def test_regression_introducing_fix_is_rejected(
+        self, pm: PromptManager, stage_dir: Path
+    ) -> None:
+        """Reviewer says REVISE; the LLM "fix" removes main.py's __main__
+        block (introducing a critical issue that wasn't there before).
+        The fix MUST be rejected and the prior good files kept."""
+        cfg = CodeAgentConfig(
+            architecture_planning=False,
+            sequential_generation=False,
+            tree_search_enabled=False,
+            hard_validation=True,    # need hard_validate to score files
+            exec_fix_max_iterations=0,
+            review_max_rounds=1,
+        )
+        good_main = (
+            '```filename:main.py\n'
+            'def main():\n    pass\n\n'
+            'if __name__ == "__main__":\n    main()\n```'
+        )
+        # Bad "fix": same shape but __main__ block stripped.
+        bad_main = (
+            '```filename:main.py\n'
+            'def main():\n    pass\n```'
+        )
+        revise = json.dumps({
+            "verdict": "REVISE", "score": 3,
+            "critical_issues": ["please simplify"],
+        })
+        # Sequence: codegen, validation passes, review=REVISE, fix=bad_main,
+        # validation rejects, files revert.
+        llm = FakeLLM(responses=[good_main, revise, bad_main])
+        agent = CodeAgent(
+            llm=llm, prompts=pm, config=cfg, stage_dir=stage_dir,
+            sandbox_factory=None,
+        )
+        result = agent.generate(topic="t", exp_plan="p", metric="m", pkg_hint="")
+        # The good main.py with __main__ guard must still be present.
+        assert "if __name__" in result.files["main.py"], (
+            "Regression-introducing fix was accepted — main.py lost its "
+            "__main__ guard"
+        )
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Blueprint coverage validation
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestBlueprintCoverage:
+    """Files planned by the blueprint that never made it to the final
+    output must be surfaced as blueprint_missing_files. Reproduces the
+    rc-20260612-004648-70c96c failure: blueprint planned config.py,
+    data.py, methods.py; output had data.py, main.py, methods.py;
+    config.py was silently lost."""
+
+    def test_missing_file_surfaced(self) -> None:
+        blueprint = {
+            "files": [
+                {"name": "config.py", "generation_order": 1},
+                {"name": "data.py", "generation_order": 2},
+                {"name": "methods.py", "generation_order": 3},
+            ]
+        }
+        final = {
+            "data.py": "...", "main.py": "...", "methods.py": "...",
+        }
+        missing = CodeAgent._validate_blueprint_coverage(blueprint, final)
+        assert missing == ["config.py"]
+
+    def test_complete_coverage_returns_empty(self) -> None:
+        blueprint = {
+            "files": [
+                {"name": "config.py", "generation_order": 1},
+                {"name": "main.py", "generation_order": 2},
+            ]
+        }
+        final = {"config.py": "...", "main.py": "..."}
+        assert CodeAgent._validate_blueprint_coverage(blueprint, final) == []
+
+    def test_no_blueprint_means_trivially_complete(self) -> None:
+        assert CodeAgent._validate_blueprint_coverage(None, {"x.py": ""}) == []
+        assert CodeAgent._validate_blueprint_coverage({}, {"x.py": ""}) == []
+
+    def test_missing_files_surface_in_generate_result(
+        self, pm: PromptManager, stage_dir: Path
+    ) -> None:
+        """End-to-end: blueprint plans 2 files, codegen emits 1, the
+        result records the missing one in blueprint_missing_files."""
+        cfg = CodeAgentConfig(
+            architecture_planning=True,
+            sequential_generation=False,
+            tree_search_enabled=False,
+            hard_validation=False,
+            exec_fix_max_iterations=0,
+            review_max_rounds=0,
+        )
+        blueprint = (
+            "```yaml\n"
+            "files:\n"
+            "  - name: config.py\n    generation_order: 1\n    purpose: cfg\n"
+            "  - name: main.py\n    generation_order: 2\n    purpose: entry\n"
+            "```\n"
+        )
+        # Codegen returns only main.py, not config.py.
+        code = '```filename:main.py\nprint("only main")\n```'
+        llm = FakeLLM(responses=[blueprint, code])
+        agent = CodeAgent(
+            llm=llm, prompts=pm, config=cfg, stage_dir=stage_dir,
+            sandbox_factory=None,
+        )
+        result = agent.generate(topic="t", exp_plan="p", metric="m", pkg_hint="")
+        assert "config.py" in result.blueprint_missing_files
+        # Coverage failure becomes a final critical issue.
+        assert any(
+            "config.py" in c for c in result.final_critical_issues
+        ), f"Expected config.py in final_critical_issues, got {result.final_critical_issues}"

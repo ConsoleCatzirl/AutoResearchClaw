@@ -765,11 +765,28 @@ def _execute_code_generation(
                     "best_score": _agent_result.best_score,
                     "tree_nodes_explored": _agent_result.tree_nodes_explored,
                     "review_rounds": _agent_result.review_rounds,
+                    "final_review_verdict": _agent_result.final_review_verdict,
+                    "final_critical_issues": _agent_result.final_critical_issues,
+                    "blueprint_missing_files": _agent_result.blueprint_missing_files,
                 },
                 indent=2,
             ),
             encoding="utf-8",
         )
+        # If the final hard validation surfaced critical issues (post-review
+        # regression, missing blueprint files, etc.), surface that to the
+        # caller so the gate review knows the artifact is not clean. We log
+        # rather than failing the stage so the operator can inspect — the
+        # gate / HITL review is the right place to refuse advancement.
+        if _agent_result.final_critical_issues:
+            logger.warning(
+                "CodeAgent: stage 10 produced %d FINAL CRITICAL issue(s) — "
+                "see code_agent_log.json. Review verdict was %r. "
+                "Missing blueprint files: %s",
+                len(_agent_result.final_critical_issues),
+                _agent_result.final_review_verdict or "(no review)",
+                _agent_result.blueprint_missing_files or "(none)",
+            )
         if _agent_result.architecture_spec:
             (stage_dir / "architecture_spec.yaml").write_text(
                 _agent_result.architecture_spec, encoding="utf-8",

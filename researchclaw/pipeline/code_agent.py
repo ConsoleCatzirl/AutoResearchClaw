@@ -112,6 +112,17 @@ class CodeAgentResult:
     best_score: float = 0.0
     tree_nodes_explored: int = 0
     review_rounds: int = 0
+    # Final reviewer verdict from phase 4 ("APPROVE" | "REVISE" | "" if no
+    # review ran or parse failed). Surfaces to stage-10's stage_health so
+    # the executor can refuse to advance on a not-APPROVE outcome.
+    final_review_verdict: str = ""
+    # Critical issues from the final hard-validation pass (after phase 4
+    # review). Non-empty means the on-disk artifact has known problems —
+    # the executor should treat this as paused/needs-rework, not done.
+    final_critical_issues: list[str] = field(default_factory=list)
+    # Files the blueprint required but the final output is missing.
+    # Catches the "config.py never made it" failure mode.
+    blueprint_missing_files: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -256,10 +267,40 @@ class CodeAgent:
 
         # Phase 5: Review dialog
         review_rounds = 0
+        final_verdict = ""
         if self._cfg.review_max_rounds > 0:
-            best.files, review_rounds = self._phase4_review(
+            best.files, review_rounds, final_verdict = self._phase4_review(
                 best.files, topic, exp_plan, metric,
             )
+
+        # Post-review hard validation: phase 4 may have accepted an LLM
+        # "fix" that passed regression check but the final files still
+        # need to be self-consistent. This is also the only place where
+        # blueprint-coverage is validated (a planned file that never made
+        # it into the final dict is a hard failure that previously slipped
+        # through silently).
+        final_critical, _ = self._hard_validate(best.files)
+        blueprint_missing = self._validate_blueprint_coverage(
+            blueprint, best.files,
+        )
+        if blueprint_missing:
+            self._log_event(
+                "  Blueprint coverage failure — missing files: "
+                + ", ".join(blueprint_missing)
+            )
+            final_critical = list(final_critical) + [
+                f"[blueprint] Required file '{f}' missing from final output"
+                for f in blueprint_missing
+            ]
+        if final_critical:
+            self._log_event(
+                f"  Final hard validation: {len(final_critical)} CRITICAL "
+                f"issue(s) remain"
+            )
+            for c in final_critical:
+                self._log_event(f"  FINAL-CRITICAL: {c}")
+        else:
+            self._log_event("  Final hard validation: clean")
 
         elapsed = time.time() - t0
         self._log_event(
@@ -276,6 +317,9 @@ class CodeAgent:
             best_score=best.score,
             tree_nodes_explored=nodes_explored,
             review_rounds=review_rounds,
+            final_review_verdict=final_verdict,
+            final_critical_issues=list(final_critical),
+            blueprint_missing_files=list(blueprint_missing),
         )
 
     # ── Phase 1: Blueprint Planning ──────────────────────────────────────
@@ -305,11 +349,18 @@ class CodeAgent:
             )
             self._log_event("  Injected domain context into blueprint prompt")
 
-        resp = self._chat(sp.system, sp.user, max_tokens=8192)
+        # Blueprint responses run large — complex experiments routinely emit
+        # 25K+ char architecture specs. The previous 8192-token cap silently
+        # truncated mid-spec, leaving the closing ``` off and the YAML
+        # parser choking on a stray backtick. 32768 absorbs realistic
+        # blueprints; the meta below records `truncated` so the failure mode
+        # is visible if it happens anyway.
+        resp = self._chat(sp.system, sp.user, max_tokens=32768)
 
         # Extract YAML block from response
         arch_spec = resp.content
         yaml_match = re.search(r"```ya?ml\s*\n(.*?)```", arch_spec, re.DOTALL)
+        fence_matched = bool(yaml_match)
         if yaml_match:
             arch_spec = yaml_match.group(1).strip()
 
@@ -322,6 +373,44 @@ class CodeAgent:
             self._log_event(f"  Parsed blueprint: {n_files} files")
         else:
             self._log_event("  WARNING: Could not parse blueprint YAML")
+
+        # Persist the raw response + parse outcome so silent fallbacks
+        # (truncation, missing fence, malformed YAML) can be diagnosed
+        # without re-running. Mirrors the stage-3/stage-5 response capture.
+        if self._stage_dir is not None:
+            try:
+                self._stage_dir.mkdir(parents=True, exist_ok=True)
+                (self._stage_dir / "blueprint_response.raw.txt").write_text(
+                    resp.content or "", encoding="utf-8"
+                )
+                (self._stage_dir / "blueprint_response.meta.json").write_text(
+                    json.dumps(
+                        {
+                            "response_length_chars": len(resp.content or ""),
+                            "model": getattr(resp, "model", None),
+                            "finish_reason": getattr(resp, "finish_reason", None),
+                            "truncated": getattr(resp, "truncated", None),
+                            "prompt_tokens": getattr(resp, "prompt_tokens", None),
+                            "completion_tokens": getattr(resp, "completion_tokens", None),
+                            "total_tokens": getattr(resp, "total_tokens", None),
+                            "max_tokens_requested": 32768,
+                            "yaml_fence_matched": fence_matched,
+                            "extracted_spec_chars": len(arch_spec),
+                            "blueprint_parsed": blueprint is not None,
+                            "blueprint_n_files": (
+                                len(blueprint.get("files", []))
+                                if blueprint else 0
+                            ),
+                        },
+                        indent=2,
+                        default=str,
+                    ),
+                    encoding="utf-8",
+                )
+            except Exception:  # noqa: BLE001 — instrumentation must not break the stage
+                logger.warning(
+                    "Failed to persist blueprint response", exc_info=True
+                )
 
         return arch_spec, blueprint
 
@@ -466,6 +555,38 @@ class CodeAgent:
             if isinstance(f, dict) and "generation_order" in f
         )
         return has_order >= 2
+
+    @staticmethod
+    def _validate_blueprint_coverage(
+        blueprint: dict[str, Any] | None,
+        final_files: dict[str, str],
+    ) -> list[str]:
+        """Return the list of blueprint-required files missing from output.
+
+        If *blueprint* is None (the planning phase failed or was skipped),
+        coverage is trivially complete and this returns ``[]``. Otherwise
+        every ``files[].name`` from the blueprint must appear as a key in
+        *final_files*; any that don't are returned (in blueprint order).
+
+        Catches the failure mode observed in rc-20260612-004648-70c96c:
+        blueprint planned ``config.py``, ``data.py``, ``methods.py``;
+        final output had ``data.py``, ``main.py``, ``methods.py`` —
+        ``config.py`` silently lost, but every reference in methods.py
+        depended on it.
+        """
+        if not blueprint:
+            return []
+        files = blueprint.get("files", [])
+        if not isinstance(files, list):
+            return []
+        required: list[str] = []
+        for entry in files:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            if isinstance(name, str) and name.strip():
+                required.append(name.strip())
+        return [r for r in required if r not in final_files]
 
     # ── Phase 2a: Sequential File Generation ─────────────────────────────
 
@@ -1325,11 +1446,31 @@ class CodeAgent:
         topic: str,
         exp_plan: str,
         metric: str,
-    ) -> tuple[dict[str, str], int]:
-        """Reviewer agent examines code; coder fixes critical issues."""
+    ) -> tuple[dict[str, str], int, str]:
+        """Reviewer agent examines code; coder fixes critical issues.
+
+        Returns ``(files, rounds, final_verdict)``. ``final_verdict`` is
+        the last parsed verdict string (``APPROVE`` / ``REVISE`` / empty
+        when no review ran or all parses failed) so the caller can refuse
+        to mark stage 10 done on a not-APPROVE outcome.
+
+        Regression guard: each round's LLM "fix" is hard-validated; if it
+        introduces *more* critical issues than the prior files had, the
+        fix is rejected and the prior files are kept. This prevents the
+        observed failure mode where the reviewer asked for changes, the
+        LLM rewrote the wrong file, and the regression was silently
+        accepted because the loop simply trusted the LLM output.
+        """
         self._log_event("Phase 4: Review dialog")
 
+        # Baseline critical count for regression detection. Files coming
+        # into phase 4 have already cleared hard validation, so this
+        # SHOULD be 0 — but we compute it from the real files rather than
+        # assume, to stay defensive.
+        baseline_critical, _ = self._hard_validate(files)
+
         rounds = 0
+        final_verdict = ""
         for r in range(self._cfg.review_max_rounds):
             rounds += 1
             files_ctx = self._format_files(files)
@@ -1353,6 +1494,7 @@ class CodeAgent:
             verdict = review.get("verdict", "APPROVE")
             score = review.get("score", 10)
             critical = review.get("critical_issues", [])
+            final_verdict = str(verdict)
 
             self._log_event(
                 f"  Review round {r + 1}: verdict={verdict}, score={score}, "
@@ -1376,11 +1518,27 @@ class CodeAgent:
             fix_resp = self._chat(sys_prompt, fix_prompt, max_tokens=16384)
 
             fixed = self._extract_files(fix_resp.content)
-            if fixed:
-                files = dict(files)
-                files.update(fixed)
+            if not fixed:
+                continue
 
-        return files, rounds
+            candidate = dict(files)
+            candidate.update(fixed)
+            candidate_critical, _ = self._hard_validate(candidate)
+            if len(candidate_critical) > len(baseline_critical):
+                # Reviewer's "fix" regressed hard-validation. Don't accept
+                # it — keep the prior files. The next round may produce
+                # better output, or the loop will exit and the executor
+                # will surface the final non-APPROVE verdict.
+                self._log_event(
+                    f"  Review round {r + 1}: REJECTED fix — "
+                    f"introduces {len(candidate_critical)} critical issue(s) "
+                    f"(baseline {len(baseline_critical)})"
+                )
+                continue
+            files = candidate
+            baseline_critical = candidate_critical
+
+        return files, rounds, final_verdict
 
     # ── Helpers ────────────────────────────────────────────────────────────
 
