@@ -33,6 +33,61 @@ from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
 
+
+# ---------------------------------------------------------------------------
+# Research-validity gates (catches the "circular simulation" antipattern
+# observed in a real stage-10 run)
+# ---------------------------------------------------------------------------
+
+# Names that suggest an effect-magnitude parameter inside a data generator.
+# When one of these appears as a numeric literal in `generate_*_corpus` /
+# `generate_*_data` AND the same name shows up elsewhere as a regressor or
+# test statistic, the experiment is measuring its own input.
+_EFFECT_PARAM_NAME_RE = re.compile(
+    r"^(?:true_effect|effect|magnitude|cohens?_d|delta|odds?(?:_ratio)?|"
+    r"beta|coef|treatment|signal|planted)"
+    r"_?(?:rate|magnitude|base|size|coef|target|level|strength|effects?)?$",
+    re.IGNORECASE,
+)
+
+_DATA_GENERATOR_FN_RE = re.compile(
+    r"^generate_(?:[a-z0-9_]+_)?(?:corpus|data|records|samples|"
+    r"annotations?)$",
+    re.IGNORECASE,
+)
+
+# Output keys that overclaim when the experiment ran on simulated data.
+_FORBIDDEN_SIMULATION_OUTPUT_KEYS = frozenset({
+    "h1_supported", "h2_supported", "h3_supported", "h4_supported",
+    "hypothesis_supported", "hypothesis_confirmed",
+    "claim_supported", "topic_confirmed",
+})
+
+def _walk_assignments(tree: ast.AST) -> "list[tuple[str, ast.AST]]":
+    """Yield (variable_name, value_node) for every simple assignment.
+
+    Used by the circularity check to scan data generators for hard-coded
+    effect-magnitude parameters.
+    """
+    out: list[tuple[str, ast.AST]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    out.append((target.id, node.value))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.value is not None:
+                out.append((node.target.id, node.value))
+    return out
+
+
+def _is_numeric_literal(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and not isinstance(node.value, bool)
+    )
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -196,6 +251,10 @@ class CodeAgent:
         self._calls = 0
         self._runs = 0
         self._log: list[str] = []
+        # Research-validity gate state: the blueprint is stashed on the
+        # agent so _hard_validate can read it without threading it through
+        # every call site.
+        self._blueprint: dict[str, Any] | None = None
         self._sandbox: _SandboxLike | None = None
 
     # ── Public API ────────────────────────────────────────────────────────
@@ -211,7 +270,6 @@ class CodeAgent:
         """Execute all enabled phases and return generated files."""
         t0 = time.time()
         self._log_event("CodeAgent.generate() started")
-
         # Phase 1: Blueprint planning
         arch_spec = ""
         blueprint = None
@@ -219,6 +277,10 @@ class CodeAgent:
             arch_spec, blueprint = self._phase1_blueprint(
                 topic, exp_plan, metric,
             )
+        # Stash blueprint for _check_research_validity gates. Even when
+        # phase 1 was skipped, this stays as None and the gates degrade
+        # to warnings only.
+        self._blueprint = blueprint
 
         # Phase 2: Code generation
         nodes_explored = 0
@@ -568,7 +630,7 @@ class CodeAgent:
         every ``files[].name`` from the blueprint must appear as a key in
         *final_files*; any that don't are returned (in blueprint order).
 
-        Catches the failure mode observed in rc-20260612-004648-70c96c:
+        Catches the failure mode observed in a real run:
         blueprint planned ``config.py``, ``data.py``, ``methods.py``;
         final output had ``data.py``, ``main.py``, ``methods.py`` —
         ``config.py`` silently lost, but every reference in methods.py
@@ -994,7 +1056,225 @@ class CodeAgent:
             except SyntaxError:
                 pass  # Already caught by syntax check above
 
+        # 8. Research-validity gates: blueprint schema, null-control, output
+        #    naming, circular data generation. Surfaces
+        #    four distinct failure modes observed in stage-10's prior runs.
+        rv_critical, rv_warnings = self._check_research_validity(files)
+        critical.extend(rv_critical)
+        warnings.extend(rv_warnings)
+
         return critical, warnings
+
+    def _check_research_validity(
+        self, files: dict[str, str],
+    ) -> tuple[list[str], list[str]]:
+        """Four gates against the 'circular simulation' antipattern.
+
+        Each gate maps to one of the recommendations from the post-mortem
+        in a real stage-10 run. They share the same blueprint
+        metadata (`study_type`, `data_source`) so they can be evaluated in
+        one pass.
+        """
+        critical: list[str] = []
+        warnings: list[str] = []
+
+        study_type, data_source, _null_required = (
+            self._extract_blueprint_metadata(self._blueprint)
+        )
+        is_simulation = data_source == "simulation" or (
+            study_type or ""
+        ).startswith("simulation_")
+
+        # Gate #3: Blueprint schema. The blueprint MUST declare what kind
+        # of study this is so the other gates can apply the right checks.
+        if self._blueprint is not None:
+            if not study_type:
+                warnings.append(
+                    "[blueprint] Missing `study_type` field. Declare one of: "
+                    "empirical, simulation_power, simulation_method_check."
+                )
+            if not data_source:
+                warnings.append(
+                    "[blueprint] Missing `data_source` field. Declare one of: "
+                    "real, simulation, hybrid."
+                )
+            if study_type == "empirical" and data_source == "simulation":
+                critical.append(
+                    "[blueprint] Contradictory framing: study_type=empirical "
+                    "but data_source=simulation. An experiment that synthesizes "
+                    "its own data cannot empirically test the hypothesis — the "
+                    "data IS the conclusion. Either declare study_type="
+                    "simulation_power (and add a null control), or supply real "
+                    "data."
+                )
+
+        # Gate #1: Null-control. A simulation that doesn't run the same
+        # analysis on null data cannot distinguish "method has power" from
+        # "method has uncontrolled type-I error".
+        if is_simulation and not self._has_null_control_evidence(files):
+            critical.append(
+                "[null_control] Simulation-mode experiment lacks a null-data "
+                "control. Add a function whose name contains `null_control` "
+                "or `placebo` that runs the SAME analysis on data with all "
+                "effect parameters zeroed, then compare. Without this, "
+                "rejecting H0 means nothing — it could be the planted effect "
+                "OR random noise mistaken for signal."
+            )
+
+        # Gate #2: Circular data generation.
+        circ = self._check_circular_data_generation(files)
+        if circ:
+            if is_simulation and study_type == "simulation_power":
+                # Honest power analysis: planted effects ARE the design.
+                warnings.extend(circ)
+            else:
+                critical.extend(circ)
+
+        # Gate #4: Output-naming honesty.
+        bad_keys = self._find_forbidden_output_keys(files)
+        if bad_keys and is_simulation:
+            critical.append(
+                f"[output_naming] Simulation-mode experiment uses output keys "
+                f"that overclaim empirical support: {sorted(bad_keys)}. Rename "
+                f"to `effect_recovered_when_planted`, "
+                f"`false_positive_under_null`, `power_analysis_passes`. These "
+                f"names accurately describe what the simulation measured."
+            )
+
+        return critical, warnings
+
+    @staticmethod
+    def _extract_blueprint_metadata(
+        blueprint: dict[str, Any] | None,
+    ) -> tuple[str, str, bool]:
+        """Return (study_type, data_source, null_control_required)."""
+        if not blueprint:
+            return "", "", False
+        st = str(blueprint.get("study_type") or "").strip().lower()
+        ds = str(blueprint.get("data_source") or "").strip().lower()
+        nc_raw = blueprint.get("null_control")
+        nc = (
+            (isinstance(nc_raw, str) and nc_raw.lower() == "required")
+            or nc_raw is True
+        )
+        return st, ds, nc
+
+    @staticmethod
+    def _has_null_control_evidence(files: dict[str, str]) -> bool:
+        """True if any file declares a function/class with `null_control`
+        or `placebo` in its name. Combined with the prompt's explicit
+        instruction, this catches the common failure mode."""
+        for code in files.values():
+            try:
+                tree = ast.parse(code)
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    name = node.name.lower()
+                    if "null_control" in name or "placebo" in name:
+                        return True
+                elif isinstance(node, ast.ClassDef):
+                    name = node.name.lower()
+                    if "nullcontrol" in name or "placebo" in name:
+                        return True
+        return False
+
+    @staticmethod
+    def _check_circular_data_generation(
+        files: dict[str, str],
+    ) -> list[str]:
+        """Find effect-magnitude constants inside data-generation functions
+        whose names also appear as test statistics elsewhere.
+
+        Catches: `generate_h1_data` assigns `treatment_rate = 0.55`, and
+        methods.py builds a regressor named `treatment_bin`. The test then
+        'finds' the rate that was planted.
+        """
+        planted: dict[str, list[tuple[str, str]]] = {}
+        for fname, code in files.items():
+            if not fname.endswith(".py"):
+                continue
+            try:
+                tree = ast.parse(code)
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(
+                    node, (ast.FunctionDef, ast.AsyncFunctionDef)
+                ):
+                    continue
+                if not _DATA_GENERATOR_FN_RE.match(node.name):
+                    continue
+                for var_name, value in _walk_assignments(node):
+                    if (
+                        _EFFECT_PARAM_NAME_RE.match(var_name)
+                        and _is_numeric_literal(value)
+                    ):
+                        planted.setdefault(fname, []).append(
+                            (node.name, var_name)
+                        )
+
+        if not planted:
+            return []
+
+        # Look for the stem of each planted variable elsewhere in the
+        # codebase (e.g. `treatment_rate` → stem `treatment` → match
+        # `treatment_bin`).
+        suspect_stems: set[tuple[str, str, str]] = set()
+        for fname, hits in planted.items():
+            for gen_fn, var in hits:
+                stem = re.split(
+                    r"_?(rate|magnitude|base|size|coef|target|level|"
+                    r"strength|effects?)$",
+                    var, maxsplit=1, flags=re.IGNORECASE,
+                )[0]
+                if len(stem) < 3:
+                    continue
+                suspect_stems.add((fname, gen_fn, stem))
+
+        issues: list[str] = []
+        for src_file, gen_fn, stem in suspect_stems:
+            stem_re = re.compile(
+                rf"\b{re.escape(stem)}(?:_[a-z0-9]+)?\b", re.IGNORECASE,
+            )
+            for other_fname, other_code in files.items():
+                if other_fname == src_file:
+                    continue
+                if not other_fname.endswith(".py"):
+                    continue
+                if stem_re.search(other_code):
+                    issues.append(
+                        f"[circularity] `{src_file}::{gen_fn}` hard-codes "
+                        f"effect-magnitude `{stem}*` as a numeric constant, "
+                        f"and `{other_fname}` uses the same stem as a "
+                        f"regressor/statistic. The test is measuring its own "
+                        f"input. Pair with a null control (simulation_power "
+                        f"study) or replace synthetic data with real data."
+                    )
+                    break
+        return issues
+
+    @staticmethod
+    def _find_forbidden_output_keys(files: dict[str, str]) -> set[str]:
+        """Return the subset of forbidden simulation-output keys that
+        appear as string constants or keyword args in any .py file."""
+        found: set[str] = set()
+        for code in files.values():
+            try:
+                tree = ast.parse(code)
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(
+                    node.value, str
+                ):
+                    if node.value in _FORBIDDEN_SIMULATION_OUTPUT_KEYS:
+                        found.add(node.value)
+                elif isinstance(node, ast.keyword) and node.arg:
+                    if node.arg in _FORBIDDEN_SIMULATION_OUTPUT_KEYS:
+                        found.add(node.arg)
+        return found
 
     def _repair_critical_issues(
         self,

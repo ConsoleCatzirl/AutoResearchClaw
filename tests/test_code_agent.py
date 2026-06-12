@@ -757,7 +757,7 @@ class TestPhase4RegressionRejection:
     """The review loop must reject reviewer "fixes" that introduce more
     hard-validation criticals than the prior files had.
 
-    Reproduces the failure mode from rc-20260612-004648-70c96c where the
+    Reproduces the failure mode from a real run where the
     reviewer asked for changes, the LLM "fixed" by rewriting the wrong
     file (main.py instead of data.py), and the regression was silently
     accepted because the loop trusted the LLM output."""
@@ -862,7 +862,7 @@ class TestPhase4RegressionRejection:
 class TestBlueprintCoverage:
     """Files planned by the blueprint that never made it to the final
     output must be surfaced as blueprint_missing_files. Reproduces the
-    rc-20260612-004648-70c96c failure: blueprint planned config.py,
+    the original failure: blueprint planned config.py,
     data.py, methods.py; output had data.py, main.py, methods.py;
     config.py was silently lost."""
 
@@ -927,3 +927,315 @@ class TestBlueprintCoverage:
         assert any(
             "config.py" in c for c in result.final_critical_issues
         ), f"Expected config.py in final_critical_issues, got {result.final_critical_issues}"
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Research-validity gates (circular-simulation antipattern, from a stage-10 post-mortem)
+# ──────────────────────────────────────────────────────────────────────
+
+
+def _make_validity_agent(
+    pm: PromptManager,
+    stage_dir: Path,
+    *,
+    topic: str = "machine learning experiment",
+    blueprint: dict[str, Any] | None = None,
+) -> CodeAgent:
+    cfg = CodeAgentConfig(
+        architecture_planning=False,
+        sequential_generation=False,
+        tree_search_enabled=False,
+        hard_validation=False,        # we'll invoke _hard_validate directly
+        exec_fix_max_iterations=0,
+        review_max_rounds=0,
+    )
+    agent = CodeAgent(
+        llm=FakeLLM(responses=[]), prompts=pm, config=cfg,
+        stage_dir=stage_dir, sandbox_factory=None,
+    )
+    agent._topic = topic
+    agent._blueprint = blueprint
+    return agent
+
+
+class TestGate1NullControl:
+    """Gate #1: simulation-mode experiments must run the analysis on
+    null data (effect=0) as well as planted data, so the test's null
+    rejection rate can be checked."""
+
+    def test_simulation_without_null_control_is_critical(
+        self, pm: PromptManager, stage_dir: Path,
+    ) -> None:
+        agent = _make_validity_agent(
+            pm, stage_dir,
+            blueprint={
+                "study_type": "simulation_power",
+                "data_source": "simulation",
+                "files": [{"name": "main.py"}],
+            },
+        )
+        files = {
+            "main.py": (
+                'def run_analysis():\n'
+                '    return {"effect_recovered_when_planted": True}\n\n'
+                'if __name__ == "__main__":\n    run_analysis()\n'
+            ),
+        }
+        critical, _ = agent._hard_validate(files)
+        assert any("[null_control]" in c for c in critical), critical
+
+    def test_simulation_with_null_control_function_passes(
+        self, pm: PromptManager, stage_dir: Path,
+    ) -> None:
+        agent = _make_validity_agent(
+            pm, stage_dir,
+            blueprint={
+                "study_type": "simulation_power",
+                "data_source": "simulation",
+                "null_control": "required",
+                "files": [{"name": "main.py"}],
+            },
+        )
+        files = {
+            "main.py": (
+                'def run_planted_analysis():\n    return {"x": 1}\n\n'
+                'def run_null_control():\n'
+                '    """Run the same analysis on data with effect=0."""\n'
+                '    return {"x": 0}\n\n'
+                'if __name__ == "__main__":\n'
+                '    run_planted_analysis()\n    run_null_control()\n'
+            ),
+        }
+        critical, _ = agent._hard_validate(files)
+        assert not any("[null_control]" in c for c in critical), critical
+
+    def test_real_data_study_skips_null_control_check(
+        self, pm: PromptManager, stage_dir: Path,
+    ) -> None:
+        """An empirical study on real data doesn't need a null control —
+        the world provides the null when the hypothesis is wrong."""
+        agent = _make_validity_agent(
+            pm, stage_dir,
+            blueprint={
+                "study_type": "empirical",
+                "data_source": "real",
+                "files": [{"name": "main.py"}],
+            },
+        )
+        files = {
+            "main.py": (
+                'if __name__ == "__main__":\n    print("metric: 0.5")\n'
+            ),
+        }
+        critical, _ = agent._hard_validate(files)
+        assert not any("[null_control]" in c for c in critical), critical
+
+
+class TestGate2Circularity:
+    """Gate #2: data generator that hard-codes effect magnitudes whose
+    names also appear in analysis files (the original failure mode)."""
+
+    def test_planted_treatment_rate_used_as_regressor_is_critical(
+        self, pm: PromptManager, stage_dir: Path,
+    ) -> None:
+        # Empirical claim + simulated data with circular structure → critical.
+        agent = _make_validity_agent(
+            pm, stage_dir,
+            blueprint={
+                "study_type": "empirical",
+                "data_source": "real",  # avoids the empirical+simulation gate
+                "files": [{"name": "main.py"}],
+            },
+        )
+        files = {
+            "data.py": (
+                "def generate_h1_data(seed):\n"
+                "    treatment_rate = 0.55  # planted\n"
+                "    effect_base = 0.62    # planted\n"
+                "    return treatment_rate, effect_base\n"
+            ),
+            "methods.py": (
+                "def fit_model(records):\n"
+                "    treatment_bin = [r['treatment'] for r in records]\n"
+                "    return treatment_bin\n"
+            ),
+            "main.py": (
+                'if __name__ == "__main__":\n    pass\n'
+            ),
+        }
+        critical, warnings = agent._hard_validate(files)
+        all_issues = critical + warnings
+        assert any("[circularity]" in c for c in all_issues), all_issues
+        # Empirical-with-real-data context → gate fires as CRITICAL.
+        assert any("[circularity]" in c for c in critical), critical
+
+    def test_power_study_gets_warning_not_critical(
+        self, pm: PromptManager, stage_dir: Path,
+    ) -> None:
+        """In an honest power-analysis study, planted effects ARE the
+        design — circularity is expected. Surface as warning, not critical."""
+        agent = _make_validity_agent(
+            pm, stage_dir,
+            blueprint={
+                "study_type": "simulation_power",
+                "data_source": "simulation",
+                "files": [{"name": "main.py"}],
+            },
+        )
+        files = {
+            "data.py": (
+                "def generate_h1_data(seed):\n"
+                "    treatment_rate = 0.55\n"
+                "    return treatment_rate\n"
+            ),
+            "methods.py": (
+                "def fit(rs):\n    treatment_bin = rs[0]\n    return treatment_bin\n"
+            ),
+            "main.py": (
+                "def run_null_control():\n    return 0\n\n"
+                'if __name__ == "__main__":\n    run_null_control()\n'
+            ),
+        }
+        critical, warnings = agent._hard_validate(files)
+        # Circularity surfaces as warning in simulation_power mode.
+        assert any("[circularity]" in w for w in warnings), warnings
+        assert not any("[circularity]" in c for c in critical), critical
+
+    def test_no_circularity_when_planted_var_not_referenced_elsewhere(
+        self, pm: PromptManager, stage_dir: Path,
+    ) -> None:
+        agent = _make_validity_agent(pm, stage_dir)
+        files = {
+            "data.py": (
+                "def generate_corpus(seed):\n"
+                "    learning_rate = 0.01  # unrelated constant\n"
+                "    return learning_rate\n"
+            ),
+            "main.py": (
+                "def fit(): pass\n"
+                'if __name__ == "__main__": pass\n'
+            ),
+        }
+        critical, warnings = agent._hard_validate(files)
+        assert not any("[circularity]" in i for i in critical + warnings)
+
+
+class TestGate3BlueprintSchema:
+    """Gate #3: blueprint must declare study_type + data_source. Empirical
+    + simulation is a contradiction."""
+
+    def test_empirical_claim_with_simulation_data_is_critical(
+        self, pm: PromptManager, stage_dir: Path,
+    ) -> None:
+        agent = _make_validity_agent(
+            pm, stage_dir,
+            blueprint={
+                "study_type": "empirical",
+                "data_source": "simulation",
+                "files": [{"name": "main.py"}],
+            },
+        )
+        files = {"main.py": 'if __name__ == "__main__": pass\n'}
+        critical, _ = agent._hard_validate(files)
+        assert any(
+            "[blueprint]" in c and "Contradictory" in c for c in critical
+        ), critical
+
+    def test_missing_study_type_is_warning(
+        self, pm: PromptManager, stage_dir: Path,
+    ) -> None:
+        agent = _make_validity_agent(
+            pm, stage_dir,
+            blueprint={
+                "data_source": "real",
+                "files": [{"name": "main.py"}],
+            },
+        )
+        files = {"main.py": 'if __name__ == "__main__": pass\n'}
+        critical, warnings = agent._hard_validate(files)
+        assert any("study_type" in w for w in warnings)
+        assert not any(
+            "[blueprint] Contradictory" in c for c in critical
+        )
+
+    def test_no_blueprint_no_blueprint_gates(
+        self, pm: PromptManager, stage_dir: Path,
+    ) -> None:
+        """When phase 1 was skipped, the blueprint gates can't fire."""
+        agent = _make_validity_agent(pm, stage_dir, blueprint=None)
+        files = {"main.py": 'if __name__ == "__main__": pass\n'}
+        critical, warnings = agent._hard_validate(files)
+        assert not any("[blueprint]" in i for i in critical + warnings)
+
+
+class TestGate4OutputNaming:
+    """Gate #4: simulation experiments must not use `h1_supported`-style
+    output keys that overclaim empirical support."""
+
+    def test_h1_supported_in_simulation_is_critical(
+        self, pm: PromptManager, stage_dir: Path,
+    ) -> None:
+        agent = _make_validity_agent(
+            pm, stage_dir,
+            blueprint={
+                "study_type": "simulation_power",
+                "data_source": "simulation",
+                "files": [{"name": "main.py"}],
+            },
+        )
+        files = {
+            "main.py": (
+                "def report(results):\n"
+                "    return {'h1_supported': True, 'effect': 0.5}\n\n"
+                "def run_null_control(): return 0\n\n"
+                'if __name__ == "__main__":\n    run_null_control()\n'
+            ),
+        }
+        critical, _ = agent._hard_validate(files)
+        assert any("[output_naming]" in c for c in critical), critical
+        assert any("h1_supported" in c for c in critical)
+
+    def test_h1_supported_in_real_data_study_is_allowed(
+        self, pm: PromptManager, stage_dir: Path,
+    ) -> None:
+        agent = _make_validity_agent(
+            pm, stage_dir,
+            blueprint={
+                "study_type": "empirical",
+                "data_source": "real",
+                "files": [{"name": "main.py"}],
+            },
+        )
+        files = {
+            "main.py": (
+                "def report(): return {'h1_supported': True}\n"
+                'if __name__ == "__main__": report()\n'
+            ),
+        }
+        critical, _ = agent._hard_validate(files)
+        assert not any("[output_naming]" in c for c in critical)
+
+    def test_honest_output_keys_pass(
+        self, pm: PromptManager, stage_dir: Path,
+    ) -> None:
+        agent = _make_validity_agent(
+            pm, stage_dir,
+            blueprint={
+                "study_type": "simulation_power",
+                "data_source": "simulation",
+                "files": [{"name": "main.py"}],
+            },
+        )
+        files = {
+            "main.py": (
+                "def report():\n"
+                "    return {\n"
+                "        'effect_recovered_when_planted': True,\n"
+                "        'false_positive_under_null': False,\n"
+                "    }\n\n"
+                "def run_null_control(): return 0\n\n"
+                'if __name__ == "__main__": report()\n'
+            ),
+        }
+        critical, _ = agent._hard_validate(files)
+        assert not any("[output_naming]" in c for c in critical)
