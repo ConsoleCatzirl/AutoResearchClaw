@@ -27,9 +27,10 @@ def create_sandbox(config: ExperimentConfig, workdir: Path) -> SandboxProtocol:
         docker_cfg = config.docker
 
         if not DockerSandbox.check_docker_available():
-            logger.warning(
+            logger.error(
                 "Docker daemon is not reachable — "
-                "falling back to subprocess sandbox."
+                "falling back to subprocess sandbox (no network/environment "
+                "isolation from the orchestrator process)."
             )
             return ExperimentSandbox(config.sandbox, workdir)
 
