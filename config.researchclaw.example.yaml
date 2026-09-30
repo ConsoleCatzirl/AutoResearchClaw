@@ -74,6 +74,8 @@ llm:
 literature_search:
   # Stage 4 academic search backends, queried in this order.
   # CrossRef (no key needed) adds strong DOI/humanities coverage.
+  # "pubmed" / "pmc" (NCBI E-utilities) are also available, but are
+  # biomedical-only and so off by default.
   sources:
     - "openalex"
     - "crossref"

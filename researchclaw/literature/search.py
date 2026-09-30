@@ -28,6 +28,7 @@ from researchclaw.literature.arxiv_client import search_arxiv
 from researchclaw.literature.crossref_client import search_crossref
 from researchclaw.literature.models import Author, Paper
 from researchclaw.literature.openalex_client import search_openalex
+from researchclaw.literature.pubmed_client import search_pubmed
 from researchclaw.literature.semantic_scholar import search_semantic_scholar
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,8 @@ logger = logging.getLogger(__name__)
 # OpenAlex first (10K/day, broadest coverage), then CrossRef (no key,
 # ~50/s polite, strong humanities/DOI metadata), then S2 (1K/5min), then
 # arXiv (1 req/3s) — least pressure on the most restrictive APIs.
+# PubMed/PMC are opt-in (``sources=("pubmed",)``): they are biomedical-only
+# and add noise for other fields.
 _DEFAULT_SOURCES = ("openalex", "crossref", "semantic_scholar", "arxiv")
 
 
@@ -208,6 +211,21 @@ def search_papers(
                 source_stats["crossref"] = len(papers)
                 logger.info("CrossRef returned %d papers for %r", len(papers), query)
                 time.sleep(0.1)
+
+            elif src_lower in ("pubmed", "pmc"):
+                papers = search_pubmed(
+                    query, limit=limit, year_min=year_min, db=src_lower,
+                )
+                all_papers.extend(papers)
+                cache_put(query, src_lower, limit, _papers_to_dicts(papers))
+                source_stats[src_lower] = len(papers)
+                logger.info(
+                    "PubMed (%s) returned %d papers for %r",
+                    src_lower, len(papers), query,
+                )
+                # The client enforces NCBI's 3 req/s ceiling itself; this
+                # small inter-source gap just smooths the load pattern.
+                time.sleep(0.4)
 
             else:
                 logger.warning("Unknown literature source: %s (skipped)", src)
