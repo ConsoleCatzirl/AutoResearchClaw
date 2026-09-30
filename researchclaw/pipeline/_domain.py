@@ -12,7 +12,11 @@ sites while routing every decision through the newer detector.
 
 from __future__ import annotations
 
-from researchclaw.domains.detector import DomainProfile, detect_domain as _detect_profile
+from researchclaw.domains.detector import (
+    DomainProfile,
+    detect_domain as _detect_profile,
+    get_profile,
+)
 
 _TOP_VENUES_BY_PARENT: dict[str, str] = {
     "ml": "NeurIPS, ICML, ICLR",
@@ -136,6 +140,11 @@ def _is_ml_domain(domain_id: str) -> bool:
 # forks (chemistry, economics, …) are added here as their prompt banks land.
 _HEP_PROMPT_BANK_IDS: frozenset[str] = frozenset({"hep_ph"})
 
+# Coarse IDs that get their own prompt bank fork. "history" (evidence_method
+# historic — archival/citation-driven) needs distinct paper-writing prose;
+# every other profile stays on the ml.py bank.
+_NONCOMPUTATIONAL_PROMPT_BANK_IDS: frozenset[str] = frozenset({"history"})
+
 
 def _prompt_bank_domain_from_config(config: object) -> str:
     """Pick the prompt bank (``"ml"`` or ``"hep_ph"``) for this run.
@@ -155,6 +164,8 @@ def _prompt_bank_domain_from_config(config: object) -> str:
         profile_id = ""
     if profile_id in _HEP_PROMPT_BANK_IDS:
         return "hep_ph"
+    if profile_id in _NONCOMPUTATIONAL_PROMPT_BANK_IDS:
+        return profile_id
     if profile_id:
         return "ml"
 
@@ -187,4 +198,73 @@ def _prompt_bank_domain_from_config(config: object) -> str:
         return "ml"
     if coarse_id in _HEP_PROMPT_BANK_IDS:
         return "hep_ph"
+    if coarse_id in _NONCOMPUTATIONAL_PROMPT_BANK_IDS:
+        return coarse_id
     return "ml"
+
+
+# ---------------------------------------------------------------------------
+# Evidence method resolution (stages 9-14)
+# ---------------------------------------------------------------------------
+
+
+def resolve_evidence_method(config: object, run_dir=None) -> str:
+    """Return ``"computational"`` or ``"historic"`` for this run.
+
+    Resolution order:
+    1. If *run_dir* is given and ``stage-09*/exp_plan.yaml`` already records
+       an ``evidence_method`` (decided once, at EXPERIMENT_DESIGN), that
+       decision is authoritative for every later stage (10-14) so they all
+       agree even if domain detection would answer differently later.
+    2. ``config.project.profile`` (set by ``--profile`` or
+       ``project.profile:``) — the explicit user choice wins over topic
+       detection, mirroring :func:`_prompt_bank_domain_from_config`.
+    3. Otherwise, detect from the domain profile's
+       ``default_evidence_method`` (topic-based keyword/LLM detection via
+       :func:`researchclaw.domains.detector.detect_domain`).
+    """
+    if run_dir is not None:
+        try:
+            from pathlib import Path as _Path
+            import yaml as _yaml
+            for _plan_path in sorted(_Path(run_dir).glob("stage-09*/exp_plan.yaml")):
+                try:
+                    _data = _yaml.safe_load(_plan_path.read_text(encoding="utf-8"))
+                except _yaml.YAMLError:
+                    continue
+                if isinstance(_data, dict) and _data.get("evidence_method"):
+                    return str(_data["evidence_method"])
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        profile_id = str(getattr(getattr(config, "project", object()), "profile", "") or "").strip()
+    except Exception:  # noqa: BLE001
+        profile_id = ""
+    if profile_id:
+        forced_profile = get_profile(profile_id)
+        if forced_profile is not None:
+            return str(getattr(forced_profile, "default_evidence_method", "computational") or "computational")
+
+    topic = ""
+    domains: tuple[str, ...] = ()
+    try:
+        research = getattr(config, "research", None)
+        if research is not None:
+            topic = str(getattr(research, "topic", "") or "")
+            domains_raw = getattr(research, "domains", ()) or ()
+            domains = tuple(str(d) for d in domains_raw)
+    except Exception:  # noqa: BLE001
+        pass
+    if not topic:
+        return "computational"
+
+    domain_hints = ", ".join(
+        str(d).strip().replace("-", " ").replace("_", " ") for d in domains if str(d).strip()
+    )
+    hypotheses = f"Configured domains: {domain_hints}." if domain_hints else ""
+    try:
+        profile = _detect_profile(topic=topic, hypotheses=hypotheses)
+    except Exception:  # noqa: BLE001
+        return "computational"
+    return str(getattr(profile, "default_evidence_method", "computational") or "computational")

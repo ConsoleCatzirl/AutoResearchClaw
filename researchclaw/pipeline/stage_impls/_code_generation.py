@@ -43,6 +43,55 @@ _CONTINUOUS_ENVS = {
 }
 
 
+_NONCOMPUTATIONAL_STAGE10_NOTE: dict[str, str] = {
+    "historic": (
+        "This is an argument- and textual-evidence-based project "
+        "(evidence_method: historic) — the research question is tested "
+        "against textual/documentary evidence gathered in "
+        "EXPERIMENT_RUN, not against a computational experiment."
+    ),
+}
+
+
+def _execute_nonexperimental_code_generation_noop(
+    stage_dir: Path,
+    run_dir: Path,
+    config: RCConfig,
+    mode: str,
+) -> StageResult:
+    """Stage 10 for non-computational domains (history): no code
+    to generate.
+
+    Writes minimal placeholder artifacts satisfying the stage contract
+    (``experiment/``, ``experiment_spec.md``) so downstream stages'
+    ``input_files`` checks still pass, without invoking code_agent.py or
+    opencode_bridge.py for a project that has no code.
+    """
+    exp_dir = stage_dir / "experiment"
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    (exp_dir / "README.md").write_text(
+        "No code was generated for this project.\n\n"
+        f"Topic: {config.research.topic}\n\n"
+        + _NONCOMPUTATIONAL_STAGE10_NOTE[mode] + "\n",
+        encoding="utf-8",
+    )
+    (stage_dir / "experiment_spec.md").write_text(
+        "# Experiment Spec\n\n"
+        f"evidence_method: {mode}\n\n"
+        "No code generation applies. See exp_plan.yaml for the claims "
+        "under examination; EXPERIMENT_RUN gathers the corresponding "
+        "evidence for each.\n",
+        encoding="utf-8",
+    )
+    logger.info("Stage 10 (%s): no-op — no code required for evidence_method=%s", mode, mode)
+    return StageResult(
+        stage=Stage.CODE_GENERATION,
+        status=StageStatus.DONE,
+        artifacts=("experiment/", "experiment_spec.md"),
+        evidence_refs=("stage-10/experiment_spec.md",),
+    )
+
+
 def _execute_collider_plan_generation(
     stage_dir: Path,
     run_dir: Path,
@@ -239,6 +288,16 @@ def _execute_code_generation(
             stage_dir, run_dir, config, adapters, llm=llm, prompts=prompts
         )
     # ── End ColliderAgent bypass ──────────────────────────────────────────────
+
+    # ── Non-computational bypass ──────────────────────────────────────────────
+    # History (historic) projects test claims via textual evidence, not
+    # code. No-op this stage rather than generating code for a project that
+    # has none.
+    from researchclaw.pipeline._domain import resolve_evidence_method
+    _evidence_method_10 = resolve_evidence_method(config, run_dir)
+    if _evidence_method_10 == "historic":
+        return _execute_nonexperimental_code_generation_noop(stage_dir, run_dir, config, _evidence_method_10)
+    # ── End non-computational bypass ──────────────────────────────────────────
 
     exp_plan = _read_prior_artifact(run_dir, "exp_plan.yaml") or ""
     metric = config.experiment.metric_key

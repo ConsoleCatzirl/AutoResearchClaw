@@ -83,7 +83,19 @@ _STRICT_SECTIONS: set[str] = {
     "quantitative",
     "main results",
     "experimental setup",  # Catches wrong epoch/lr claims
+    # Humanities (philosophy/history) paper-draft sections — see
+    # prompts/humanities.py — where a fabricated quote would land.
+    "argument",
+    "objections and replies",
 }
+
+# Quoted-passage patterns: straight double quotes and LaTeX-style `` ... ''.
+# Single quotes are deliberately excluded — too many false positives from
+# contractions/possessives in prose.
+_QUOTE_RE = re.compile(
+    r'"([^"]{20,600})"'
+    r"|``([^\']{20,600})\'\'",
+)
 
 # Lenient sections — unverified numbers cause WARNING only
 _LENIENT_SECTIONS: set[str] = {
@@ -118,6 +130,15 @@ class FabricatedCondition:
 
 
 @dataclass
+class UnverifiedQuote:
+    """A quoted passage in the paper that doesn't match any verified source."""
+
+    text: str
+    line_number: int
+    section: str
+
+
+@dataclass
 class VerificationResult:
     """Outcome of paper verification."""
 
@@ -125,10 +146,12 @@ class VerificationResult:
     severity: str  # "PASS" | "WARN" | "REJECT"
     unverified_numbers: list[UnverifiedNumber] = field(default_factory=list)
     fabricated_conditions: list[FabricatedCondition] = field(default_factory=list)
+    unverified_quotes: list[UnverifiedQuote] = field(default_factory=list)
     strict_violations: int = 0
     lenient_violations: int = 0
     total_numbers_checked: int = 0
     total_numbers_verified: int = 0
+    total_quotes_checked: int = 0
     config_warnings: list[str] = field(default_factory=list)
     summary: str = ""
 
@@ -244,8 +267,21 @@ def verify_paper(
             )
             result.unverified_numbers.append(unv)
 
-            is_strict = _is_strict_section(section_lower, strict_sections)
-            if is_strict or in_table:
+            # Non-computational (historic) papers have no experiment
+            # output to match a bare number against — a number reproduced
+            # from a verified quote is already covered above (registered
+            # into registry.values by VerifiedRegistry.from_evidence), and
+            # a fabricated *quote* still REJECTs via _check_quotes below,
+            # which has real ground truth to check against. A bare,
+            # paraphrased number here (a date, a count) has nothing to
+            # verify it against either way, so it warns instead of
+            # REJECTing — escalating to REJECT would require a plausibility
+            # heuristic (e.g. a "reasonable year" range) that can't actually
+            # distinguish a real number from a fabricated one anyway.
+            is_strict = (
+                _is_strict_section(section_lower, strict_sections) or in_table
+            ) and not registry.claims
+            if is_strict:
                 result.strict_violations += 1
             else:
                 result.lenient_violations += 1
@@ -255,6 +291,17 @@ def verify_paper(
 
     # 5b. BUG-23 P2: Check training config claims (epochs, dataset, etc.)
     result.config_warnings = _check_training_config(tex_text, registry)
+
+    # 5c. History domains (evidence_method=historic): check quoted passages
+    # against verified_quotes. Only runs when the registry actually has
+    # quotes, so computational papers (which quote prior authors freely in
+    # Related Work, unrelated to this project's own evidence) see no
+    # behavior change.
+    if registry.verified_quotes:
+        result.unverified_quotes, result.total_quotes_checked, quote_strict_violations = (
+            _check_quotes(tex_text, registry, sections, strict_sections)
+        )
+        result.strict_violations += quote_strict_violations
 
     # 6. Determine severity
     if result.strict_violations > 0 or len(result.fabricated_conditions) > 0:
@@ -481,6 +528,43 @@ def _check_condition_names(
     return fabricated
 
 
+def _check_quotes(
+    tex_text: str,
+    registry: VerifiedRegistry,
+    sections: list[tuple[int, str]],
+    strict_sections: set[str],
+) -> tuple[list[UnverifiedQuote], int, int]:
+    """Check quoted passages against ``registry.verified_quotes``.
+
+    Returns ``(unverified_quotes, total_checked, strict_violations)``.
+    """
+    unverified: list[UnverifiedQuote] = []
+    total_checked = 0
+    strict_violations = 0
+    lines = tex_text.split("\n")
+
+    for m in _QUOTE_RE.finditer(tex_text):
+        quote_text = m.group(1) or m.group(2) or ""
+        if not quote_text.strip():
+            continue
+        total_checked += 1
+        if registry.is_verified_quote(quote_text):
+            continue
+
+        line_idx = tex_text.count("\n", 0, m.start())
+        section = _section_at_line(sections, line_idx)
+        section_lower = section.lower() if section else ""
+        unverified.append(UnverifiedQuote(
+            text=quote_text[:200],
+            line_number=line_idx + 1,
+            section=section or "(preamble)",
+        ))
+        if _is_strict_section(section_lower, strict_sections):
+            strict_violations += 1
+
+    return unverified, total_checked, strict_violations
+
+
 def _check_training_config(
     tex_text: str,
     registry: VerifiedRegistry,
@@ -552,4 +636,9 @@ def _build_summary(result: VerificationResult) -> str:
         parts.append(f"fabricated_conditions={names}")
     if result.config_warnings:
         parts.append(f"config_warnings={len(result.config_warnings)}")
+    if result.total_quotes_checked:
+        parts.append(
+            f"quotes_checked={result.total_quotes_checked}, "
+            f"unverified_quotes={len(result.unverified_quotes)}"
+        )
     return "; ".join(parts)

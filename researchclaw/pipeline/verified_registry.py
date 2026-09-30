@@ -34,6 +34,13 @@ _INFRA_KEYS: set[str] = {
 # Metric key patterns for per-seed results (e.g. "DQN/0/metric")
 _PER_SEED_PATTERN = re.compile(r"^(.+)/(\d+)/(.+)$")
 
+# Numbers embedded in a quote's own text (dates, page numbers, counts).
+# Mirrors paper_verifier._NUMBER_RE's extraction semantics so a number
+# reproduced from a verified quote is recognized as the same value.
+_NUMBER_IN_TEXT_RE = re.compile(
+    r"(?<![a-zA-Z_\\])(-?\d+\.?\d*(?:[eE][+-]?\d+)?)(?![a-zA-Z_])"
+)
+
 
 @dataclass
 class ConditionResult:
@@ -61,6 +68,17 @@ class ConditionResult:
 
 
 @dataclass
+class ClaimResult:
+    """A falsifiable claim tested against textual/documentary evidence
+    (history)."""
+
+    id: str
+    text: str = ""
+    verdict: str = "inconclusive"
+    evidence_ids: list[str] = field(default_factory=list)
+
+
+@dataclass
 class VerifiedRegistry:
     """Registry of all numbers grounded in experiment data."""
 
@@ -71,6 +89,101 @@ class VerifiedRegistry:
     primary_metric_std: float | None = None
     metric_direction: str = "maximize"  # "maximize" or "minimize"
     training_config: dict[str, Any] = field(default_factory=dict)
+
+    # Non-computational domains (history): quotes grounded in real cached
+    # source text, and claim verdicts, built by from_evidence().
+    verified_quotes: dict[str, str] = field(default_factory=dict)
+    claims: dict[str, ClaimResult] = field(default_factory=dict)
+
+    @property
+    def has_content(self) -> bool:
+        """Whether this registry has anything to verify against — numeric
+        experiment values, textual evidence quotes, or claim verdicts. Call
+        sites that used to gate on ``bool(registry.values)`` should use
+        this instead so non-computational papers aren't silently skipped."""
+        return bool(self.values or self.verified_quotes or self.claims)
+
+    def add_quote(self, quote: str, source: str) -> None:
+        """Register a verified quote (normalized) with its provenance."""
+        normalized = " ".join(quote.split())
+        if normalized:
+            self.verified_quotes[normalized] = source
+
+    def is_verified_quote(self, text: str, *, min_len: int = 20) -> bool:
+        """Check whether *text* (a candidate quotation from the paper)
+        actually appears in some verified source's cached text.
+
+        Short strings are ignored (``min_len``) to avoid false negatives on
+        incidental short phrases that happen to coincide with common words.
+        """
+        normalized = " ".join(text.split())
+        if len(normalized) < min_len:
+            return True
+        # Only "candidate is contained in a verified quote" proves
+        # provenance. The reverse direction would accept a candidate that
+        # merely CONTAINS a verified quote plus invented text around it.
+        return any(normalized in quote for quote in self.verified_quotes)
+
+    @classmethod
+    def from_evidence(cls, experiment_summary: dict) -> VerifiedRegistry:
+        """Build a registry from a non-computational ``experiment_summary.json``
+        (``evidence_method: "historic"`` — see stage_impls/_analysis.py).
+
+        Each ``evidence_items[].quote`` was already checked against the cited
+        source's cached full text before being written (see
+        ``_execute_nonexperimental_evidence_collection`` in
+        ``stage_impls/_execution.py``, which drops any quote not found
+        verbatim in the source) — so registering it here (and registering
+        any numbers found inside the quote's own text) is trusting
+        provenance already verified upstream, not re-trusting the LLM.
+        """
+        reg = cls()
+        claims = experiment_summary.get("claims") or []
+        evidence_items = experiment_summary.get("evidence_items") or []
+
+        for item in evidence_items:
+            if not isinstance(item, dict):
+                continue
+            quote = str(item.get("quote", "")).strip()
+            cite_key = str(item.get("cite_key", ""))
+            if not quote:
+                continue
+            # An evidence item's own quote is itself verified provenance —
+            # stage 12 already checked it against the source before writing
+            # evidence_summary.json (see _execute_textual_evidence_collection).
+            source_desc = f"evidence_item[{item.get('id', '?')}]:{cite_key}"
+            reg.add_quote(quote, source_desc)
+
+            # Numbers inside that verified quote (a cited date, page number,
+            # or count) are just as verified as the quote itself — register
+            # them so paper_verifier's general number scanner recognizes a
+            # reproduced figure instead of flagging it as fabricated, and so
+            # the number is verified everywhere it's repeated, not only
+            # inside the exact quoted span.
+            for num_str in _NUMBER_IN_TEXT_RE.findall(quote):
+                try:
+                    reg.add_value(float(num_str), f"{source_desc} (quote)")
+                except ValueError:
+                    continue
+
+        for c in claims:
+            if not isinstance(c, dict):
+                continue
+            cid = str(c.get("id", ""))
+            if not cid:
+                continue
+            reg.claims[cid] = ClaimResult(
+                id=cid,
+                text=str(c.get("text", "")),
+                verdict=str(c.get("verdict", "inconclusive")),
+                evidence_ids=[str(e) for e in (c.get("evidence_ids") or [])],
+            )
+
+        logger.info(
+            "VerifiedRegistry.from_evidence: %d verified quotes, %d claims",
+            len(reg.verified_quotes), len(reg.claims),
+        )
+        return reg
 
     def add_value(self, value: float, source: str) -> None:
         """Register a verified numeric value with its provenance."""
@@ -152,6 +265,11 @@ class VerifiedRegistry:
             ``"maximize"`` or ``"minimize"`` — used for best-result detection.
         """
         reg = cls(metric_direction=metric_direction)
+
+        # Non-computational domains (history): merge in the
+        # quotes/claims path alongside the (empty) numeric path below.
+        if experiment_summary.get("evidence_method") == "historic":
+            _merge_into(reg, cls.from_evidence(experiment_summary))
 
         # --- 1. Extract condition-level and per-seed metrics ---
         best_run = experiment_summary.get("best_run", {})
@@ -391,6 +509,8 @@ def _merge_into(target: VerifiedRegistry, source: VerifiedRegistry) -> None:
         if target.primary_metric == source.primary_metric:
             target.primary_metric_std = source.primary_metric_std
     target.training_config.update(source.training_config)
+    target.verified_quotes.update(source.verified_quotes)
+    target.claims.update(source.claims)
 
 
 def _enrich_from_refinement_log(reg: VerifiedRegistry, refinement_log: dict) -> None:

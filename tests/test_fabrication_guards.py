@@ -210,6 +210,96 @@ class TestStage20HardGuard:
         # Full integration test requires a complete run dir, tested via pipeline test
         assert True  # Placeholder; see integration test below
 
+    def _run_dir_with_failed_experiment(self, tmp_path: Path) -> Path:
+        run_dir = tmp_path / "rc-test"
+        (run_dir / "stage-14").mkdir(parents=True)
+        (run_dir / "stage-14" / "experiment_summary.json").write_text(
+            json.dumps({
+                "best_run": {"status": "failed", "metrics": {}},
+                "condition_summaries": {},
+                "metrics_summary": {},
+            }),
+            encoding="utf-8",
+        )
+        (run_dir / "stage-19").mkdir(parents=True)
+        (run_dir / "stage-19" / "paper_revised.md").write_text(
+            "# Paper\n\nSome argumentation, no numeric results.", encoding="utf-8"
+        )
+        return run_dir
+
+    def _config(self, tmp_path: Path, *, topic: str, quality_threshold: float = 0.0):
+        from researchclaw.config import RCConfig
+        data = {
+            "project": {"name": "rc-test", "mode": "docs-first"},
+            "research": {
+                "topic": topic,
+                "domains": ["ml"],
+                "daily_paper_count": 2,
+                "quality_threshold": quality_threshold,
+            },
+            "runtime": {"timezone": "UTC"},
+            "notifications": {"channel": "local"},
+            "knowledge_base": {"backend": "markdown", "root": str(tmp_path / "kb")},
+            "openclaw_bridge": {"use_memory": True, "use_message": True},
+            "llm": {
+                "provider": "openai-compatible",
+                "base_url": "http://localhost:1234/v1",
+                "api_key_env": "RC_TEST_KEY",
+                "api_key": "inline-test-key",
+                "primary_model": "fake-model",
+                "fallback_models": [],
+            },
+            "security": {"hitl_required_stages": [5, 9, 20]},
+            "experiment": {"mode": "sandbox"},
+        }
+        return RCConfig.from_dict(data, project_root=tmp_path, check_paths=False)
+
+    def test_blocks_when_not_literature_first(self, tmp_path: Path) -> None:
+        """A normal (non-lit-first) topic with zero verified experiment
+        values and a failed experiment is still hard-blocked."""
+        from researchclaw.pipeline.stage_impls._review_publish import _execute_quality_gate
+        from researchclaw.pipeline.stages import StageStatus
+
+        run_dir = self._run_dir_with_failed_experiment(tmp_path)
+        stage_dir = run_dir / "stage-20"
+        stage_dir.mkdir(parents=True)
+        cfg = self._config(tmp_path, topic="Improving transformer efficiency")
+
+        mock_vr = MagicMock()
+        mock_vr.values = {}
+        mock_vr.condition_names = set()
+        with patch(
+            "researchclaw.pipeline.verified_registry.VerifiedRegistry.from_run_dir",
+            return_value=mock_vr,
+        ):
+            result = _execute_quality_gate(stage_dir, run_dir, cfg, MagicMock(), llm=None)
+
+        assert result.status == StageStatus.FAILED
+        assert "VerifiedRegistry has zero real experiment values" in (result.error or "")
+
+    def test_bypasses_for_literature_first_topic(self, tmp_path: Path) -> None:
+        """A survey/review topic (literature-first) must not be blocked by
+        the zero-experiment-values guard — it never produces experiment
+        data by design, mirroring stage 17's existing bypass."""
+        from researchclaw.pipeline.stage_impls._review_publish import _execute_quality_gate
+        from researchclaw.pipeline.stages import StageStatus
+
+        run_dir = self._run_dir_with_failed_experiment(tmp_path)
+        stage_dir = run_dir / "stage-20"
+        stage_dir.mkdir(parents=True)
+        cfg = self._config(tmp_path, topic="A survey of transformer efficiency methods")
+
+        mock_vr = MagicMock()
+        mock_vr.values = {}
+        mock_vr.condition_names = set()
+        with patch(
+            "researchclaw.pipeline.verified_registry.VerifiedRegistry.from_run_dir",
+            return_value=mock_vr,
+        ):
+            result = _execute_quality_gate(stage_dir, run_dir, cfg, MagicMock(), llm=None)
+
+        assert "VerifiedRegistry has zero real experiment values" not in (result.error or "")
+
 
 # ---------------------------------------------------------------------------
 # Test: Stage 12 duration anomaly logging

@@ -40,7 +40,6 @@ from researchclaw.prompts import PromptManager
 
 logger = logging.getLogger(__name__)
 
-
 def _execute_resource_planning(
     stage_dir: Path,
     run_dir: Path,
@@ -51,6 +50,29 @@ def _execute_resource_planning(
     prompts: PromptManager | None = None,
 ) -> StageResult:
     exp_plan = _read_prior_artifact(run_dir, "exp_plan.yaml") or ""
+
+    from researchclaw.pipeline._domain import resolve_evidence_method
+    _evidence_method_11 = resolve_evidence_method(config, run_dir)
+    if _evidence_method_11 == "historic":
+        schedule = {
+            "tasks": [],
+            "total_gpu_budget": 0,
+            "generated": _utcnow_iso(),
+            "_meta": {
+                "source": "nonexperimental_noop",
+                "note": f"No compute schedule applies — evidence_method: {_evidence_method_11}.",
+            },
+        }
+        (stage_dir / "schedule.json").write_text(
+            json.dumps(schedule, indent=2), encoding="utf-8"
+        )
+        return StageResult(
+            stage=Stage.RESOURCE_PLANNING,
+            status=StageStatus.DONE,
+            artifacts=("schedule.json",),
+            evidence_refs=("stage-11/schedule.json",),
+        )
+
     schedule: dict[str, Any] | None = None
     schedule_source = "template"
     if llm is not None:
@@ -158,6 +180,15 @@ def _execute_experiment_run(
     runs_dir = stage_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
     mode = config.experiment.mode
+
+    # ── Non-computational bypass ─────────────────────────────────────────
+    from researchclaw.pipeline._domain import resolve_evidence_method
+    _evidence_method_12 = resolve_evidence_method(config, run_dir)
+    if _evidence_method_12 == "historic":
+        return _execute_nonexperimental_evidence_collection(
+            stage_dir, run_dir, config, _evidence_method_12, llm=llm,
+        )
+    # ── End non-computational bypass ──────────────────────────────────────
 
     # ── ColliderAgent physics mode ─────────────────────────────────────
     if mode == "collider_agent":
@@ -573,6 +604,286 @@ def _execute_experiment_run(
     )
 
 
+_MAX_CARD_EXCERPT_CHARS = 3000
+
+
+def _normalize_ws(text: str) -> str:
+    """Collapse runs of whitespace so a quote that wraps across lines in the
+    source still matches."""
+    return " ".join(text.split())
+
+
+def _load_evidence_sources(run_dir: Path) -> list[dict[str, str]]:
+    """Read stage-06 cards (and their cached full text via source_path) as
+    candidate evidence sources for historic (textual-evidence) claim
+    evaluation."""
+    cards_dir_str = _read_prior_artifact(run_dir, "cards/")
+    sources: list[dict[str, str]] = []
+    if not cards_dir_str:
+        return sources
+    cards_dir = Path(cards_dir_str)
+    for card_path in sorted(cards_dir.glob("*.md")):
+        try:
+            card_text = card_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        excerpt = card_text
+        m = re.search(r"## Source_Path\n(.+)", card_text)
+        if m:
+            source_path = m.group(1).strip()
+            if source_path:
+                # source_path is read back from a card file, so confine it to
+                # the shared artifacts directory rather than trusting it.
+                artifacts_root = run_dir.parent.resolve()
+                full_path = (run_dir.parent / source_path).resolve()
+                if full_path.is_relative_to(artifacts_root):
+                    try:
+                        full_text = full_path.read_text(encoding="utf-8")
+                        excerpt = full_text[:_MAX_CARD_EXCERPT_CHARS]
+                    except (OSError, UnicodeDecodeError):
+                        pass
+                else:
+                    logger.warning(
+                        "Stage 12: ignoring card source_path outside the "
+                        "artifacts directory: %s", source_path,
+                    )
+        sources.append({"cite_key": card_path.stem, "text": excerpt[:_MAX_CARD_EXCERPT_CHARS]})
+    return sources
+
+
+def _read_exp_plan_claims(run_dir: Path) -> list[dict[str, Any]]:
+    exp_plan_text = _read_prior_artifact(run_dir, "exp_plan.yaml") or ""
+    import yaml as _yaml_ec
+    try:
+        exp_plan = _yaml_ec.safe_load(exp_plan_text) or {}
+    except _yaml_ec.YAMLError:
+        exp_plan = {}
+    claims = exp_plan.get("claims") if isinstance(exp_plan, dict) else None
+    return claims if isinstance(claims, list) else []
+
+
+def _execute_nonexperimental_evidence_collection(
+    stage_dir: Path,
+    run_dir: Path,
+    config: RCConfig,
+    mode: str,
+    *,
+    llm: LLMClient | None = None,
+) -> StageResult:
+    """Stage 12 for non-computational domains: gather the evidence for each
+    claim in exp_plan.yaml, instead of running code.
+
+    ``mode="historic"`` gathers quotes/citations from cached sources (stage
+    6 cards), keeping only quotes that appear verbatim in the cited source.
+
+    Writes ``runs/evidence_summary.json`` — the raw evidence bundle stage 14
+    (RESULT_ANALYSIS) reads to produce claim verdicts and analysis.md.
+    """
+    claims = _read_exp_plan_claims(run_dir)
+    runs_dir = stage_dir / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+
+    sources = _load_evidence_sources(run_dir)
+    evidence_items: list[dict[str, Any]] = []
+    content_warnings: list[str] = []
+    gathering_failed = False
+    _failure_error = (
+        "evidence-gathering LLM call never returned a valid evidence_items "
+        "list after retries"
+    )
+    # Say why nothing was gathered instead of writing an unlabeled empty
+    # result that reads as "the sources support nothing".
+    if not claims:
+        content_warnings.append(
+            "exp_plan.yaml declares no claims, so there was nothing to "
+            "gather evidence for."
+        )
+    elif llm is None:
+        content_warnings.append(
+            "no LLM client was available, so no evidence was gathered — "
+            "this is NOT a finding that the sources support nothing."
+        )
+    elif not sources:
+        gathering_failed = True
+        _failure_error = (
+            "no cached sources (stage-06 cards) were available to gather "
+            "evidence from"
+        )
+        content_warnings.append(
+            f"{_failure_error}; the claims could not be evaluated."
+        )
+    if llm is not None and claims and sources:
+        # Every collected source goes in, not just the first N: this used to
+        # be sources[:20], an alphabetical-by-cite_key (case-sensitive, so
+        # capitalized keys sorted first for reasons unrelated to relevance)
+        # prefix that silently excluded whatever didn't fit — a relevant
+        # source could never reach the LLM simply because its name sorts
+        # past position 20. Each card is already capped at
+        # _MAX_CARD_EXCERPT_CHARS, so there's no hard size ceiling here to
+        # preserve.
+        _sources_block = "\n\n".join(
+            f"[{s['cite_key']}]\n{s['text']}" for s in sources
+        )
+        _valid_keys = {s["cite_key"] for s in sources}
+        _source_text = {s["cite_key"]: _normalize_ws(s["text"]) for s in sources}
+        # One LLM call PER CLAIM, not one combined call across every claim.
+        # A single call asked to find evidence for a dozen claims against
+        # dozens of sources needs a correspondingly large completion, and
+        # can exhaust its max_tokens budget partway through while still
+        # closing its JSON cleanly enough to parse — silently discarding
+        # every claim after whichever one it happened to reach the limit
+        # on, indistinguishable from "the sources genuinely support
+        # nothing for them" (seen live: 13 items covering 6 of 12 claims, the
+        # other 6 stuck at zero, with the analysis itself later inferring a
+        # gathering failure from the pattern rather than the code ever
+        # having detected it). Splitting by claim keeps each call's
+        # required output small — one claim's worth of items instead of a
+        # dozen claims' — and isolates a genuine per-claim failure from
+        # every other claim's result instead of one bad call silently
+        # zeroing out the whole batch.
+        _failed_claim_ids: list[str] = []
+        for claim in claims:
+            _claim_id = str(claim.get("id", "?"))
+            _prompt = (
+                "Find evidence in the sources below that bears on this "
+                "single claim (for it, against it, or neutral). Output "
+                'ONLY valid JSON: {"evidence_items": [{"id": str, '
+                '"cite_key": str (must match a source below), "quote": '
+                "str (a real excerpt from that source's text — do NOT "
+                'invent text not present in the source), "stance": '
+                '"for"|"against"|"neutral"}]}. An empty list is a valid, '
+                "honest answer if no source bears on this claim.\n\n"
+                f"Claim {_claim_id}: {claim.get('text', '')}\n\n"
+                f"Sources:\n{_sources_block}"
+            )
+            # Two independent layers of retry, mirroring the
+            # experiment-repair pattern:
+            # _chat_with_prompt's own retries=2 covers a raised exception
+            # (subprocess/session failure); the loop below covers a call
+            # that *succeeds* but returns something that doesn't parse
+            # into the required {"evidence_items": [...]} shape at all, or
+            # that the client itself flags as cut off by the token limit
+            # (resp.truncated / finish_reason == "length") — both treated
+            # as a failed attempt rather than accepted at face value. A
+            # well-formed, untruncated response reporting zero matches is
+            # still accepted as a legitimate null result (see
+            # content_warnings below) rather than retried into fabricating
+            # evidence just to clear a quota.
+            parsed: Any = None
+            _valid_shape = False
+            for _attempt in range(2):
+                try:
+                    resp = _chat_with_prompt(
+                        llm, "You output ONLY valid JSON. Nothing else.", _prompt,
+                        json_mode=True, max_tokens=4096, retries=2,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(
+                        "Stage 12 (historic): evidence-gathering LLM call "
+                        "failed for claim %s (attempt %d/2): %s",
+                        _claim_id, _attempt + 1, exc,
+                    )
+                    continue
+                if getattr(resp, "truncated", False) or resp.finish_reason == "length":
+                    logger.warning(
+                        "Stage 12 (historic): evidence-gathering response "
+                        "for claim %s was truncated by the token limit "
+                        "(attempt %d/2) — treating as a failed attempt, "
+                        "not a null finding.", _claim_id, _attempt + 1,
+                    )
+                    continue
+                parsed = _safe_json_loads(resp.content, None)
+                if isinstance(parsed, dict) and isinstance(parsed.get("evidence_items"), list):
+                    _valid_shape = True
+                    break
+                logger.warning(
+                    "Stage 12 (historic): evidence-gathering response for "
+                    "claim %s did not contain a valid evidence_items list "
+                    "(attempt %d/2): %r",
+                    _claim_id, _attempt + 1, (resp.content[:300] if resp else resp),
+                )
+
+            if not _valid_shape:
+                _failed_claim_ids.append(_claim_id)
+                continue
+
+            _claim_had_item = False
+            for item in parsed["evidence_items"]:
+                if not isinstance(item, dict):
+                    continue
+                cite_key = str(item.get("cite_key", ""))
+                quote = str(item.get("quote", "")).strip()
+                # Anti-fabrication: only keep evidence whose WHOLE quote
+                # appears in the cited source's text (whitespace-normalized).
+                # Checking only a prefix would let invented text trail a
+                # genuine opening phrase, and downstream VerifiedRegistry
+                # trusts every kept quote in full.
+                if cite_key not in _valid_keys or not quote:
+                    continue
+                if _normalize_ws(quote) not in _source_text.get(cite_key, ""):
+                    logger.warning(
+                        "Stage 12 (historic): dropping unverifiable quote "
+                        "attributed to %s (not found in source text)", cite_key,
+                    )
+                    continue
+                item["claim_ids"] = [_claim_id]
+                evidence_items.append(item)
+                _claim_had_item = True
+            if not _claim_had_item:
+                content_warnings.append(
+                    f"claim {_claim_id}: evidence-gathering returned a "
+                    "well-formed but empty result — a genuine null "
+                    "finding, not a parsing failure; treat with the same "
+                    "scrutiny as any other reported result, not as "
+                    "'gathering broke'."
+                )
+
+        if _failed_claim_ids:
+            gathering_failed = True
+            content_warnings.append(
+                "evidence-gathering LLM call never returned a valid "
+                "evidence_items list after retries for claim(s): "
+                f"{', '.join(_failed_claim_ids)} — this means 'gathering "
+                "failed' for those specific claims, NOT 'the sources "
+                "support nothing for them'. Re-run Stage 12 instead of "
+                "proceeding on it."
+            )
+
+    (runs_dir / "evidence_summary.json").write_text(
+        json.dumps({
+            "evidence_method": "historic",
+            "claims": claims,
+            "evidence_items": evidence_items,
+            "sources_considered": [s["cite_key"] for s in sources],
+            "content_warnings": content_warnings,
+            "generated": _utcnow_iso(),
+        }, indent=2),
+        encoding="utf-8",
+    )
+    if gathering_failed:
+        logger.error(
+            "Stage 12 (historic): evidence-gathering failed after retries — "
+            "failing the stage instead of proceeding on an unlabeled empty result"
+        )
+        return StageResult(
+            stage=Stage.EXPERIMENT_RUN,
+            status=StageStatus.FAILED,
+            artifacts=("runs/",),
+            error=_failure_error,
+            evidence_refs=("stage-12/runs/evidence_summary.json",),
+        )
+    logger.info(
+        "Stage 12 (historic): gathered %d verified evidence items across %d claims",
+        len(evidence_items), len(claims),
+    )
+    return StageResult(
+        stage=Stage.EXPERIMENT_RUN,
+        status=StageStatus.DONE,
+        artifacts=("runs/",),
+        evidence_refs=("stage-12/runs/evidence_summary.json",),
+    )
+
+
 def _execute_iterative_refine(
     stage_dir: Path,
     run_dir: Path,
@@ -595,6 +906,47 @@ def _execute_iterative_refine(
             return f
         except (TypeError, ValueError):
             return None
+
+    # Non-computational domains (history): there is no code to refine. If a
+    # claim's evidence was inconclusive, a fuller loop would pull additional
+    # sources — for now, converge immediately on whatever
+    # evidence_summary.json Stage 12 produced.
+    from researchclaw.pipeline._domain import resolve_evidence_method
+    _evidence_method_13 = resolve_evidence_method(config, run_dir)
+    if _evidence_method_13 == "historic":
+        import shutil as _shutil_te
+
+        final_dir = stage_dir / "experiment_final"
+        final_dir.mkdir(exist_ok=True)
+        runs_artifact = _read_prior_artifact(run_dir, "runs/")
+        if runs_artifact and Path(runs_artifact).is_dir():
+            for _item in Path(runs_artifact).iterdir():
+                if _item.is_file():
+                    _shutil_te.copy2(_item, final_dir / _item.name)
+
+        iterations: list[dict[str, Any]] = []
+        skipped = True
+        skip_reason = (
+            f"No code to refine — evidence_method: {_evidence_method_13}. "
+            "Converged on the evidence gathered in Stage 12."
+        )
+
+        (stage_dir / "refinement_log.json").write_text(
+            json.dumps({
+                "generated": _utcnow_iso(),
+                "evidence_method": _evidence_method_13,
+                "skipped": skipped,
+                "skip_reason": skip_reason,
+                "iterations": iterations,
+            }, indent=2),
+            encoding="utf-8",
+        )
+        return StageResult(
+            stage=Stage.ITERATIVE_REFINE,
+            status=StageStatus.DONE,
+            artifacts=("refinement_log.json", "experiment_final/"),
+            evidence_refs=("stage-13/refinement_log.json",),
+        )
 
     # Agent-based modes (collider_agent, biology_agent, stat_agent): no Python
     # refinement loop — the agent handled the full pipeline atomically in

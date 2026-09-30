@@ -57,6 +57,11 @@ def _get_review_compiled_pdf():
     return _review_compiled_pdf
 
 
+def _get_topic_is_literature_first():
+    from researchclaw.pipeline.stage_impls._paper_writing import _topic_is_literature_first
+    return _topic_is_literature_first
+
+
 # ---------------------------------------------------------------------------
 # _collect_experiment_evidence
 # ---------------------------------------------------------------------------
@@ -634,6 +639,19 @@ def _execute_quality_gate(
                 _vr_zero_values = True
     except Exception:
         pass
+    # A literature-first paper (survey/review/meta-analysis topic, or
+    # project_mode="docs-first") is never expected to produce experiment
+    # values in the first place — mirrors the same bypass PAPER_DRAFT
+    # (stage 17) already applies via `_empirical_domains`. Without this,
+    # every literature-only or argumentation-based paper is unconditionally
+    # blocked here regardless of domain, even though its lack of numeric
+    # experiment data is expected, not evidence of fabrication.
+    if _vr_zero_values and _get_topic_is_literature_first()(config):
+        logger.info(
+            "Stage 20: bypassing zero-values guard — topic is literature-first "
+            "(survey/review topic or docs-first project mode)"
+        )
+        _vr_zero_values = False
     if _vr_zero_values:
         logger.error(
             "Stage 20 BLOCKED: VerifiedRegistry has zero real experiment values "
@@ -2184,7 +2202,7 @@ def _execute_export_publish(
                 metric_direction=config.experiment.metric_direction,
                 best_only=True,
             )
-            if _vr22.values:
+            if _vr22.has_content:
                 _vresult = _verify_paper(tex_content, _vr22)
                 (stage_dir / "paper_verification.json").write_text(
                     json.dumps({

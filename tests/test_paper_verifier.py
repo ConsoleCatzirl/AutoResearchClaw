@@ -252,3 +252,124 @@ class TestRealPapers:
         result = verify_paper(tex, reg)
         # May or may not reject (moderate case), but should find issues
         assert len(result.unverified_numbers) > 0 or result.lenient_violations > 0
+
+
+# ---------------------------------------------------------------------------
+# Quote checking — historic (textual-evidence) domains
+# ---------------------------------------------------------------------------
+
+
+class TestQuoteChecking:
+    def _registry_with_quote(self, quote: str) -> VerifiedRegistry:
+        summary = {
+            "evidence_method": "historic",
+            "claims": [],
+            "evidence_items": [
+                {"id": "E1", "cite_key": "src1", "quote": quote, "stance": "for", "claim_ids": []},
+            ],
+            "metrics_summary": {},
+        }
+        return VerifiedRegistry.from_experiment(summary)
+
+    def test_verified_quote_passes(self):
+        quote = "The faculty of reason is autonomous in this domain of inquiry."
+        reg = self._registry_with_quote(quote)
+        tex = (
+            r"\section{Argument}" + "\n"
+            f'As the text states, "{quote}" This grounds the thesis.\n'
+        )
+        result = verify_paper(tex, reg)
+        assert result.total_quotes_checked >= 1
+        assert not result.unverified_quotes
+        assert result.severity == "PASS"
+
+    def test_fabricated_quote_in_strict_section_rejects(self):
+        reg = self._registry_with_quote(
+            "The faculty of reason is autonomous in this domain of inquiry."
+        )
+        tex = (
+            r"\section{Argument}" + "\n"
+            'The source claims, "This sentence was never actually written by anyone cited here." '
+            "This grounds the thesis.\n"
+        )
+        result = verify_paper(tex, reg)
+        assert len(result.unverified_quotes) == 1
+        assert result.severity == "REJECT"
+
+    def test_fabricated_quote_in_lenient_section_warns_only(self):
+        reg = self._registry_with_quote(
+            "The faculty of reason is autonomous in this domain of inquiry."
+        )
+        tex = (
+            r"\section{Introduction}" + "\n"
+            'Some background: "This sentence was never actually written by anyone cited here." '
+            "provides context.\n"
+        )
+        result = verify_paper(tex, reg)
+        assert len(result.unverified_quotes) == 1
+        assert result.severity != "REJECT"
+
+    def test_no_quotes_checked_when_registry_has_no_quotes(self):
+        """Computational (numeric-only) papers see no behavior change —
+        quote checking only activates when the registry has quotes at all."""
+        reg = _make_registry(conditions={"Baseline": {0: 80.0}, "Proposed": {0: 90.0}})
+        tex = (
+            r"\section{Related Work}" + "\n"
+            'As noted, "some quoted phrase from prior literature appears here unchecked." \n'
+        )
+        result = verify_paper(tex, reg)
+        assert result.total_quotes_checked == 0
+        assert not result.unverified_quotes
+
+    def test_short_quotes_not_flagged(self):
+        reg = self._registry_with_quote(
+            "The faculty of reason is autonomous in this domain of inquiry."
+        )
+        tex = r"\section{Argument}" + '\nHe said "no" to the proposal.\n'
+        result = verify_paper(tex, reg)
+        assert not result.unverified_quotes
+
+
+# ---------------------------------------------------------------------------
+# Bare-number severity — non-computational (historic) domains
+# ---------------------------------------------------------------------------
+# There is no experiment output to match a bare, unquoted number (a date, a
+# count) against in these domains, and no plausibility heuristic can tell a
+# real one from a fabricated one — so unlike computational papers, these
+# stay WARN rather than REJECT. A fabricated *quote* still REJECTs via
+# TestQuoteChecking above, since that has real ground truth to check.
+
+
+class TestNonComputationalNumberSeverity:
+    def _registry_with_claim(self) -> VerifiedRegistry:
+        summary = {
+            "evidence_method": "historic",
+            "claims": [{"id": "C1", "text": "Some claim.", "verdict": "supported"}],
+            "evidence_items": [],
+            "metrics_summary": {},
+        }
+        return VerifiedRegistry.from_experiment(summary)
+
+    def test_unverified_bare_number_in_historic_argument_warns_not_rejects(self):
+        reg = self._registry_with_claim()
+        tex = (
+            r"\section{Argument}" + "\n"
+            "The treatise survives in 47 manuscripts across three archives.\n"
+        )
+        result = verify_paper(tex, reg)
+        assert any(u.value == 47.0 for u in result.unverified_numbers)
+        assert result.strict_violations == 0
+        assert result.severity != "REJECT"
+
+    def test_unverified_bare_number_in_computational_results_still_rejects(self):
+        reg = _make_registry(
+            conditions={"Baseline": {0: 80.0}, "Proposed": {0: 90.0}}
+        )
+        tex = (
+            r"\section{Results}" + "\n"
+            "Accuracy improved to 73.5 percent on the held-out set.\n"
+        )
+        result = verify_paper(tex, reg)
+        assert any(u.value == 73.5 for u in result.unverified_numbers)
+        assert result.strict_violations > 0
+        assert result.severity == "REJECT"

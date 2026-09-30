@@ -1,0 +1,71 @@
+domain_id: history
+display_name: History
+parent_domain: ""
+
+# History papers test a falsifiable historical claim against archival and
+# documentary evidence, not code + a runnable experiment.
+default_evidence_method: historic
+
+experiment_paradigm: comparison
+condition_terminology:
+  baseline: received/consensus account
+  proposed: thesis
+  variant: ablation (excluded document or source)
+  input: primary and secondary sources
+  metric: documentary/archival support
+
+typical_file_structure: {}
+entry_point: main.py
+
+core_libraries: []
+docker_image: researchclaw/sandbox-generic:latest
+gpu_required: false
+pip_packages: []
+
+metric_types:
+  - structured
+
+evaluation_protocol: >
+  Assess the thesis against archival and documentary evidence: what
+  supports it, what the strongest counter-account is, and whether the
+  evidence still favors the thesis once excluded-document / alternate-
+  chronology variants are considered.
+statistical_tests: []
+
+output_formats:
+  - latex_essay
+
+figure_types: []
+
+github_search_terms:
+  - history paper archival methodology
+
+paper_keywords:
+  - historiography
+  - archival research
+  - intellectual history
+  - social history
+
+compute_budget_guidance: >
+  No compute budget applies — this is an argument- and documentary-
+  evidence-based project, not a computational experiment.
+
+dataset_guidance: >
+  Evidence comes from primary sources (archival documents, correspondence,
+  records) and secondary scholarship, not a dataset. Cite every document
+  with a precise archival or bibliographic locator, and note any
+  transmission, translation, or dating uncertainty that bears on the
+  reading.
+
+code_generation_hints: >
+  Code generation is not required for a purely archival/argumentative
+  project. If a sub-analysis is genuinely computational (e.g. quantitative
+  history, network analysis of correspondence), generate code only for
+  that narrow sub-analysis and keep the rest of the evidence-gathering
+  documentary.
+
+result_analysis_hints: >
+  Analysis means weighing the documentary evidence for and against the
+  thesis, evaluating the strongest counter-account, and stating what the
+  evidence establishes versus merely suggests — not statistical hypothesis
+  testing.

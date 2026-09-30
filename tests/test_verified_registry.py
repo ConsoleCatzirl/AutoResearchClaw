@@ -485,3 +485,99 @@ class TestFromRunDir:
         # Both should be present in non-best_only mode
         assert reg.is_verified(0.7452)
         assert reg.is_verified(0.6930)
+
+
+# ---------------------------------------------------------------------------
+# from_evidence — historic (textual-evidence) domains
+# ---------------------------------------------------------------------------
+
+
+class TestFromEvidence:
+    def test_registers_quotes_and_claims(self) -> None:
+        summary = {
+            "evidence_method": "historic",
+            "claims": [
+                {"id": "C1", "text": "The thesis.", "verdict": "supported", "evidence_ids": ["E1"]},
+            ],
+            "evidence_items": [
+                {"id": "E1", "cite_key": "kant2000critique",
+                 "quote": "The faculty of reason is autonomous in this domain.",
+                 "stance": "for", "claim_ids": ["C1"]},
+            ],
+        }
+        reg = VerifiedRegistry.from_evidence(summary)
+        assert reg.is_verified_quote("The faculty of reason is autonomous in this domain.")
+        assert "C1" in reg.claims
+        assert reg.claims["C1"].verdict == "supported"
+
+    def test_candidate_embedding_a_verified_quote_is_not_verified(self) -> None:
+        """A 'quotation' that merely contains a verified quote plus invented
+        text must not pass."""
+        reg = VerifiedRegistry()
+        reg.add_quote("The faculty of reason is autonomous in this domain.", "E1:src")
+        assert reg.is_verified_quote("faculty of reason is autonomous")  # a true excerpt
+        assert not reg.is_verified_quote(
+            "The faculty of reason is autonomous in this domain. And therefore "
+            "the author also endorsed a claim he never made."
+        )
+
+    def test_short_quotes_ignored_by_min_len(self) -> None:
+        reg = VerifiedRegistry()
+        assert reg.is_verified_quote("short")  # below min_len — treated as harmless
+
+    def test_unregistered_quote_not_verified(self) -> None:
+        summary = {
+            "evidence_method": "historic",
+            "claims": [],
+            "evidence_items": [
+                {"id": "E1", "cite_key": "src1", "quote": "A real quote that was actually gathered.",
+                 "stance": "for", "claim_ids": []},
+            ],
+        }
+        reg = VerifiedRegistry.from_evidence(summary)
+        assert not reg.is_verified_quote("A completely different sentence never gathered as evidence.")
+
+    def test_has_content_true_for_quotes_only(self) -> None:
+        reg = VerifiedRegistry()
+        reg.add_quote("A sufficiently long quoted passage for testing purposes.", "src1")
+        assert reg.has_content
+        assert not reg.values
+
+    def test_has_content_false_when_empty(self) -> None:
+        assert not VerifiedRegistry().has_content
+
+    def test_from_experiment_dispatches_to_evidence_for_historic(self) -> None:
+        """from_experiment (the entry point from_run_dir uses per-file)
+        merges in quotes/claims when evidence_method == 'historic'."""
+        summary = {
+            "evidence_method": "historic",
+            "claims": [{"id": "C1", "text": "x", "verdict": "supported", "evidence_ids": []}],
+            "evidence_items": [
+                {"id": "E1", "cite_key": "src1", "quote": "A sufficiently long verified quotation here.",
+                 "stance": "for", "claim_ids": ["C1"]},
+            ],
+            "metrics_summary": {},
+        }
+        reg = VerifiedRegistry.from_experiment(summary)
+        assert reg.is_verified_quote("A sufficiently long verified quotation here.")
+        assert "C1" in reg.claims
+
+    def test_from_run_dir_merges_historic_evidence(self, tmp_path: Path) -> None:
+        run_dir = tmp_path / "run"
+        (run_dir / "stage-14").mkdir(parents=True)
+        (run_dir / "stage-14" / "experiment_summary.json").write_text(
+            json.dumps({
+                "evidence_method": "historic",
+                "claims": [{"id": "C1", "text": "x", "verdict": "supported", "evidence_ids": []}],
+                "evidence_items": [
+                    {"id": "E1", "cite_key": "src1",
+                     "quote": "A sufficiently long verified quotation for run_dir test.",
+                     "stance": "for", "claim_ids": ["C1"]},
+                ],
+                "metrics_summary": {},
+            }),
+            encoding="utf-8",
+        )
+        reg = VerifiedRegistry.from_run_dir(run_dir, best_only=True)
+        assert reg.is_verified_quote("A sufficiently long verified quotation for run_dir test.")
+        assert reg.has_content

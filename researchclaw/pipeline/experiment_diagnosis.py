@@ -315,7 +315,11 @@ def diagnose_experiment(
     _check_near_random_accuracy(diag, experiment_summary)
 
     # 12. No conditions at all
-    if not completed_conditions:
+    # Gated on planned_conditions being non-empty: a derivation/documentary
+    # paper (evidence_method: historic) has no numeric "conditions" at all, so
+    # 0/0 planned/completed is the correct, vacuous case, not a failure. Only
+    # flag this when conditions were actually planned but none completed.
+    if planned_conditions and not completed_conditions:
         diag.deficiencies.append(Deficiency(
             type=DeficiencyType.NO_CONDITIONS_COMPLETED,
             severity="critical",

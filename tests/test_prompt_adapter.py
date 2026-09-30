@@ -307,6 +307,14 @@ class TestBlueprintContext:
 # ---------------------------------------------------------------------------
 
 
+class TestHistoryAdapterRegistration:
+    def test_history_uses_history_adapter(self):
+        from researchclaw.domains.adapters.history import HistoryPromptAdapter
+        profile = get_profile("history")
+        assert profile is not None
+        assert isinstance(get_adapter(profile), HistoryPromptAdapter)
+
+
 class TestAdapterRegistration:
     def test_register_custom_adapter(self):
         class CustomAdapter(PromptAdapter):

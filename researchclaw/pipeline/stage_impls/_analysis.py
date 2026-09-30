@@ -40,6 +40,13 @@ def _execute_result_analysis(
     llm: LLMClient | None = None,
     prompts: PromptManager | None = None,
 ) -> StageResult:
+    # ── Non-computational bypass ──────────────────────────────────────────
+    from researchclaw.pipeline._domain import resolve_evidence_method
+    _evidence_method_14 = resolve_evidence_method(config, run_dir)
+    if _evidence_method_14 == "historic":
+        return _execute_nonexperimental_result_analysis(stage_dir, run_dir, config, _evidence_method_14, llm=llm)
+    # ── End non-computational bypass ───────────────────────────────────────
+
     # --- Collect experiment data ---
     exp_data = _collect_experiment_results(
         run_dir,
@@ -1136,6 +1143,141 @@ def _agent_requirements_decision(
     )
 
 
+def _execute_nonexperimental_result_analysis(
+    stage_dir: Path,
+    run_dir: Path,
+    config: RCConfig,
+    mode: str,
+    *,
+    llm: LLMClient | None = None,
+) -> StageResult:
+    """Stage 14 for non-computational domains: assess each claim from the
+    evidence Stage 12 produced, and write experiment_summary.json +
+    analysis.md.
+
+    ``mode="historic"`` weighs quotes for/against each claim (verdicts:
+    supported/refuted/mixed/inconclusive).
+
+    Mirrors the numeric path's split — stage 12 gathers raw evidence, stage
+    14 aggregates it into the artifact ``verified_registry.py`` and the
+    paper-writing stages read.
+    """
+    runs_dir_str = _read_prior_artifact(run_dir, "runs/") or ""
+    evidence_data: dict[str, Any] = {}
+    if runs_dir_str:
+        ev_path = Path(runs_dir_str) / "evidence_summary.json"
+        if ev_path.is_file():
+            try:
+                evidence_data = json.loads(ev_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                evidence_data = {}
+
+    claims = evidence_data.get("claims") if isinstance(evidence_data.get("claims"), list) else []
+
+    # mode == "historic"
+    evidence_items = (
+        evidence_data.get("evidence_items")
+        if isinstance(evidence_data.get("evidence_items"), list) else []
+    )
+
+    # Attach evidence_ids to each claim from evidence_items' claim_ids.
+    for claim in claims:
+        if not isinstance(claim, dict):
+            continue
+        cid = claim.get("id")
+        claim["evidence_ids"] = [
+            e.get("id") for e in evidence_items
+            if isinstance(e, dict) and cid in (e.get("claim_ids") or [])
+        ]
+        _for = sum(
+            1 for e in evidence_items
+            if isinstance(e, dict) and cid in (e.get("claim_ids") or []) and e.get("stance") == "for"
+        )
+        _against = sum(
+            1 for e in evidence_items
+            if isinstance(e, dict) and cid in (e.get("claim_ids") or []) and e.get("stance") == "against"
+        )
+        if _for and not _against:
+            claim["verdict"] = "supported"
+        elif _against and not _for:
+            claim["verdict"] = "refuted"
+        elif _for and _against:
+            claim["verdict"] = "mixed"
+        else:
+            claim["verdict"] = "inconclusive"
+
+    experiment_summary = {
+        "evidence_method": "historic",
+        "claims": claims,
+        "evidence_items": evidence_items,
+        "metrics_summary": {},
+        "condition_summaries": {},
+        "best_run": {"status": "completed", "metrics": {}},
+        "generated": _utcnow_iso(),
+    }
+    (stage_dir / "experiment_summary.json").write_text(
+        json.dumps(experiment_summary, indent=2), encoding="utf-8"
+    )
+
+    analysis_md: str | None = None
+    if llm is not None and claims:
+        _claims_summary = "\n".join(
+            f"- {c.get('id')} ({c.get('type')}, verdict={c.get('verdict')}): {c.get('text')}"
+            for c in claims if isinstance(c, dict)
+        )
+        _evidence_summary = "\n".join(
+            f"- [{e.get('cite_key')}] ({e.get('stance')}): \"{e.get('quote', '')[:200]}\""
+            for e in evidence_items if isinstance(e, dict)
+        )
+        try:
+            resp = _chat_with_prompt(
+                llm,
+                "You write the analysis section of a history research "
+                "project: weigh the evidence for and against each claim, state "
+                "what it establishes versus merely suggests, and note the "
+                "strongest counter-reading.",
+                (
+                    f"Topic: {config.research.topic}\n\n"
+                    f"Claims and verdicts:\n{_claims_summary}\n\n"
+                    f"Evidence gathered:\n{_evidence_summary}\n\n"
+                    "Respond with the analysis content itself, in markdown, as "
+                    "the entire text of your reply — one section per claim "
+                    "discussing the evidence and verdict, then a concluding "
+                    "assessment of whether the overall thesis holds. This is "
+                    "a single non-interactive text-completion call: there is "
+                    "no document, artifact, or file for you to create, open, "
+                    "or link to, and no further turn to continue the work in "
+                    "— the markdown you return now is used verbatim as the "
+                    "complete analysis."
+                ),
+                retries=1,
+            )
+            analysis_md = resp.content
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "Stage 14 (historic): analysis.md LLM call failed or looked "
+                "degenerate after retry — falling back to the deterministic "
+                "per-claim listing."
+            )
+
+    if not analysis_md:
+        lines = ["# Result Analysis\n", f"Topic: {config.research.topic}\n"]
+        for c in claims:
+            if not isinstance(c, dict):
+                continue
+            lines.append(f"\n## {c.get('id')} ({c.get('type')})\n{c.get('text')}\n")
+            lines.append(f"Verdict: **{c.get('verdict')}** — {len(c.get('evidence_ids') or [])} evidence item(s).\n")
+        analysis_md = "\n".join(lines)
+
+    (stage_dir / "analysis.md").write_text(analysis_md, encoding="utf-8")
+    return StageResult(
+        stage=Stage.RESULT_ANALYSIS,
+        status=StageStatus.DONE,
+        artifacts=("analysis.md", "experiment_summary.json"),
+        evidence_refs=("stage-14/analysis.md",),
+    )
+
+
 def _execute_research_decision(
     stage_dir: Path,
     run_dir: Path,
@@ -1145,6 +1287,15 @@ def _execute_research_decision(
     llm: LLMClient | None = None,
     prompts: PromptManager | None = None,
 ) -> StageResult:
+    # ── Non-computational bypass ──────────────────────────────────────────
+    from researchclaw.pipeline._domain import resolve_evidence_method
+    _evidence_method_15 = resolve_evidence_method(config, run_dir)
+    if _evidence_method_15 == "historic":
+        return _execute_nonexperimental_research_decision(
+            stage_dir, run_dir, config, _evidence_method_15, llm=llm, prompts=prompts,
+        )
+    # ── End non-computational bypass ───────────────────────────────────────
+
     # ----------------------------------------------------------------------
     # Agent-mode requirements gate (collider_agent / biology_agent / stat_agent).
     # When the manifest declares a `requirements:` list, audit the run via
@@ -1249,7 +1400,7 @@ def _execute_research_decision(
         _overlay = _get_evolution_overlay(run_dir, "research_decision")
         sp = _pm.for_stage("research_decision", evolution_overlay=_overlay, analysis=analysis)
         _user = sp.user + _degenerate_hint + _diagnosis_hint + _ablation_refine_hint
-        resp = _chat_with_prompt(llm, sp.system, _user)
+        resp = _chat_with_prompt(llm, sp.system, _user, retries=1)
         decision_md = resp.content
     else:
         decision_md = f"""# Research Decision
@@ -1326,6 +1477,141 @@ Generated: {_utcnow_iso()}
         json.dumps(decision_payload, indent=2), encoding="utf-8"
     )
     logger.info("Research decision: %s", decision)
+
+    return StageResult(
+        stage=Stage.RESEARCH_DECISION,
+        status=StageStatus.DONE,
+        artifacts=("decision.md", "decision_structured.json"),
+        evidence_refs=("stage-15/decision.md",),
+        decision=decision,
+    )
+
+
+def _execute_nonexperimental_research_decision(
+    stage_dir: Path,
+    run_dir: Path,
+    config: RCConfig,
+    mode: str,
+    *,
+    llm: LLMClient | None = None,
+    prompts: PromptManager | None = None,
+) -> StageResult:
+    """Stage 15 for non-computational domains: PROCEED/PIVOT/REFINE based on
+    the claim-derivation verdicts Stage 14 already computed, not the numeric
+    path's seed/baseline/metric criteria — those presuppose a runnable
+    experiment with numeric conditions and are structurally unsatisfiable
+    for a documentary-evidence paper. Left unbranched, the
+    numeric path's automated `no_conditions` diagnosis and its "baseline"/
+    "seed"/"metric" text-scan quality check both fire on every
+    historic paper regardless of actual quality, and the model can end up
+    inventing its own escape narrative (e.g. a PROCEED premised on "2+
+    REFINE cycles already spent" when zero had actually run) rather than
+    being given criteria that could plausibly be satisfied on their own
+    terms.
+    """
+    analysis = _read_prior_artifact(run_dir, "analysis.md") or ""
+    exp_summary_raw = _read_prior_artifact(run_dir, "experiment_summary.json") or "{}"
+    try:
+        exp_summary = json.loads(exp_summary_raw)
+    except json.JSONDecodeError:
+        exp_summary = {}
+    claims = exp_summary.get("claims") if isinstance(exp_summary.get("claims"), list) else []
+    proposed = [c for c in claims if isinstance(c, dict) and c.get("type") == "proposed"]
+
+    _refuted = [c.get("id") for c in proposed if c.get("verdict") == "refuted"]
+    _mixed = [c.get("id") for c in proposed if c.get("verdict") == "mixed"]
+    _inconclusive = [c.get("id") for c in proposed if c.get("verdict") == "inconclusive"]
+    _supported = [c.get("id") for c in proposed if c.get("verdict") == "supported"]
+    _criteria_hint = (
+        "\n\n## EVIDENCE VERDICT SUMMARY (from Stage 14 — this is a "
+        "documentary-evidence history paper; there are no seeds, "
+        "metrics, or numeric baselines to check)\n"
+        f"Proposed claims: {len(proposed)}. "
+        f"supported: {_supported or 'none'}, mixed: {_mixed or 'none'}, "
+        f"inconclusive: {_inconclusive or 'none'}, refuted: {_refuted or 'none'}.\n"
+        "A refuted claim is the only case that structurally warrants "
+        "PIVOT. An inconclusive or mixed claim warrants REFINE only if "
+        "more/better documentary evidence is plausibly available — "
+        "otherwise PROCEED with it stated as a limitation.\n"
+    )
+
+    if llm is not None:
+        _pm = prompts or PromptManager()
+        _overlay = _get_evolution_overlay(run_dir, "research_decision")
+        sp = _pm.for_stage("research_decision", evolution_overlay=_overlay, analysis=analysis)
+        _user = sp.user + _criteria_hint
+        resp = _chat_with_prompt(llm, sp.system, _user, retries=1)
+        decision_md = resp.content
+    else:
+        decision_md = f"""# Research Decision
+
+## Decision
+PROCEED
+
+## Justification
+Current derivation/evidence suggests the claims are assumption-dependent
+but not gap-ridden or refuted.
+
+## Next Actions
+- Build detailed paper outline
+
+Generated: {_utcnow_iso()}
+"""
+    (stage_dir / "decision.md").write_text(decision_md, encoding="utf-8")
+
+    decision = _parse_decision(decision_md)
+    if decision is None:
+        (stage_dir / "decision_structured.json").write_text(
+            json.dumps(
+                {
+                    "decision": None,
+                    "raw_text_excerpt": decision_md[:500],
+                    "decision_parse_failed": True,
+                    "note": (
+                        "No PROCEED/PIVOT/REFINE keyword found in model response. "
+                        "Pipeline paused; review decision.md and resume with "
+                        "--from-stage RESEARCH_DECISION after refining inputs."
+                    ),
+                    "generated": _utcnow_iso(),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        logger.warning(
+            "Stage 15 (%s): model decision response contained no recognized "
+            "keyword — pausing pipeline", mode,
+        )
+        return StageResult(
+            stage=Stage.RESEARCH_DECISION,
+            status=StageStatus.PAUSED,
+            artifacts=("decision.md", "decision_structured.json"),
+            error="Model decision response contained no PROCEED/PIVOT/REFINE keyword",
+            evidence_refs=("stage-15/decision.md", "stage-15/decision_structured.json"),
+            decision="undecided",
+        )
+
+    # Quality warnings appropriate to this evidence method — not the numeric
+    # path's baseline/seed/metric text scan, which would spuriously flag
+    # every historic decision regardless of actual quality.
+    _quality_warnings: list[str] = []
+    if _refuted and decision != "pivot":
+        _quality_warnings.append(
+            f"Decision is {decision.upper()} despite refuted claim(s): {_refuted}"
+        )
+    if _quality_warnings:
+        logger.warning("Stage 15 (%s) quality warnings: %s", mode, _quality_warnings)
+
+    decision_payload = {
+        "decision": decision,
+        "raw_text_excerpt": decision_md[:500],
+        "quality_warnings": _quality_warnings,
+        "generated": _utcnow_iso(),
+    }
+    (stage_dir / "decision_structured.json").write_text(
+        json.dumps(decision_payload, indent=2), encoding="utf-8"
+    )
+    logger.info("Research decision (%s): %s", mode, decision)
 
     return StageResult(
         stage=Stage.RESEARCH_DECISION,

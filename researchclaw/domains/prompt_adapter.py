@@ -340,6 +340,11 @@ def _build_adapter_registry() -> dict[str, type[PromptAdapter]]:
         registry["medical_observational"] = MedicalObservationalPromptAdapter
     except ImportError:
         pass
+    try:
+        from researchclaw.domains.adapters.history import HistoryPromptAdapter
+        registry["history"] = HistoryPromptAdapter
+    except ImportError:
+        pass
     return registry
 
 

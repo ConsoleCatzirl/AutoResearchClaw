@@ -923,6 +923,19 @@ def _execute_knowledge_extract(
 
     cards_dir = stage_dir / "cards"
     cards_dir.mkdir(parents=True, exist_ok=True)
+
+    # Non-computational domains get a card schema built around argument and
+    # evidence rather than problem/method/data/metrics — see the matching
+    # knowledge_extract override in prompts/history.py.
+    from researchclaw.pipeline._domain import resolve_evidence_method
+    _evidence_method_ke = resolve_evidence_method(config, run_dir)
+    if _evidence_method_ke == "historic":
+        _card_fields = ("cite_key", "thesis", "argument_structure", "key_passages",
+                        "historiographical_context", "counterarguments", "citation")
+    else:
+        _card_fields = ("cite_key", "problem", "method", "data", "metrics", "findings",
+                        "limitations", "citation")
+
     cards: list[dict[str, Any]] = []
     if llm is not None:
         _pm = prompts or PromptManager()
@@ -942,8 +955,20 @@ def _execute_knowledge_extract(
         rows = _parse_jsonl_rows(shortlist)
         for idx, paper in enumerate(rows[:6]):
             title = str(paper.get("title", f"Paper {idx + 1}"))
-            cards.append(
-                {
+            if _evidence_method_ke == "historic":
+                card = {
+                    "card_id": f"card-{idx + 1}",
+                    "title": title,
+                    "thesis": f"How this source bears on {config.research.topic}",
+                    "argument_structure": "Template argument summary",
+                    "key_passages": "Template key passage",
+                    "historiographical_context": "Template context",
+                    "counterarguments": "Template counterargument",
+                    "citation": str(paper.get("url", "")),
+                    "cite_key": str(paper.get("cite_key", "")),
+                }
+            else:
+                card = {
                     "card_id": f"card-{idx + 1}",
                     "title": title,
                     "problem": f"How to improve {config.research.topic}",
@@ -955,20 +980,11 @@ def _execute_knowledge_extract(
                     "citation": str(paper.get("url", "")),
                     "cite_key": str(paper.get("cite_key", "")),
                 }
-            )
+            cards.append(card)
     for idx, card in enumerate(cards):
         card_id = _safe_filename(str(card.get("card_id", f"card-{idx + 1}")))
         parts = [f"# {card.get('title', card_id)}", ""]
-        for key in (
-            "cite_key",
-            "problem",
-            "method",
-            "data",
-            "metrics",
-            "findings",
-            "limitations",
-            "citation",
-        ):
+        for key in _card_fields:
             parts.append(f"## {key.title()}")
             parts.append(str(card.get(key, "")))
             parts.append("")

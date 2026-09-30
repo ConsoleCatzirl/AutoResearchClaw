@@ -24,6 +24,7 @@ from researchclaw.pipeline._helpers import (
     _safe_json_loads,
     _utcnow_iso,
 )
+from researchclaw.pipeline.claim_schema import ClaimSet, SeverityDecision
 from researchclaw.pipeline.stages import Stage, StageStatus
 from researchclaw.prompts import PromptManager
 
@@ -115,6 +116,21 @@ def _execute_experiment_design(
         )
     except Exception:  # noqa: BLE001
         logger.debug("Domain detection unavailable", exc_info=True)
+
+    # ── Evidence method branch ────────────────────────────────────────────
+    # Non-computational domains test a falsifiable claim against textual/
+    # documentary evidence (history: archival, primary-source citation), not
+    # code + a runnable experiment. The baselines/proposed_methods/ablations schema
+    # below (and the CODE_GENERATION/RESOURCE_PLANNING/EXPERIMENT_RUN stages
+    # that consume it) does not apply — build a claims-based plan instead.
+    _evidence_method = (
+        getattr(_domain_profile, "default_evidence_method", "computational")
+        if _domain_profile is not None else "computational"
+    )
+    if _evidence_method == "historic":
+        return _execute_nonexperimental_design(
+            stage_dir, run_dir, config, hypotheses, _evidence_method, llm=llm, prompts=prompts,
+        )
 
     # --- Domain-specific experiment design context (YAML-driven overlay) ---
     # For ML and HEP, the active prompt bank is already domain-native so we
@@ -220,17 +236,19 @@ def _execute_experiment_design(
             max_tokens=sp.max_tokens,
         )
         raw_yaml = _extract_yaml_block(resp.content)
+        _yaml_err: yaml.YAMLError | None = None
         try:
             parsed = yaml.safe_load(raw_yaml)
-        except yaml.YAMLError:
+        except yaml.YAMLError as exc:
             parsed = None
+            _yaml_err = exc
         # Fallback: reasoning models sometimes emit the YAML without fences
         # or wrapped in prose. Try parsing the whole response as YAML.
         if not isinstance(parsed, dict):
             try:
                 parsed = yaml.safe_load(resp.content)
-            except yaml.YAMLError:
-                pass
+            except yaml.YAMLError as exc:
+                _yaml_err = _yaml_err or exc
         # Last fallback: try to find any YAML-like dict in the response
         if not isinstance(parsed, dict):
             import re as _re_yaml
@@ -260,13 +278,23 @@ def _execute_experiment_design(
             plan = parsed
         else:
             logger.warning(
-                "Stage 09: LLM response could not be parsed as YAML "
+                "Stage 09: LLM response could not be parsed as YAML: %s "
                 "(len=%d, first 200 chars: %s). Content extraction method "
                 "returned: %s",
+                _yaml_err or "<no YAMLError raised — value was not a dict>",
                 len(resp.content),
                 resp.content[:200],
                 raw_yaml[:200] if raw_yaml else "<empty>",
             )
+            # Persist the full raw response for offline diagnosis — the
+            # 200-char log excerpt above is not enough to debug a parse
+            # failure (the error is frequently deep in the document).
+            try:
+                (stage_dir / "exp_plan_response.raw.txt").write_text(
+                    resp.content, encoding="utf-8"
+                )
+            except OSError:
+                pass
             # BUG-12: Retry with a stricter, shorter prompt
             if llm is not None:
                 logger.info("Stage 09: Retrying with strict YAML-only prompt...")
@@ -594,6 +622,171 @@ def _execute_experiment_design(
         yaml.dump(plan, default_flow_style=False, allow_unicode=True),
         encoding="utf-8",
     )
+    return StageResult(
+        stage=Stage.EXPERIMENT_DESIGN,
+        status=StageStatus.DONE,
+        artifacts=("exp_plan.yaml",),
+        evidence_refs=("stage-09/exp_plan.yaml",),
+    )
+
+
+_TARGETS_FIELD_INSTRUCTIONS = (
+    "Every `baseline` and `ablation` claim needs a `targets` key: a list "
+    "of the `id`(s) of the `proposed` claim(s) it is the baseline for or "
+    "the ablation of. Declare this at the point each `baseline`/`ablation` "
+    "claim is written, not as an afterthought — you already know which "
+    "hypothesis you're writing a baseline or ablation FOR, since that's "
+    "what you were doing when you wrote it. Point `targets` at that "
+    "`proposed` claim's `id` directly (e.g. `targets: [H1]`), the same way "
+    "a derivation step later names its premise as `premise:<claim_id>` "
+    "rather than an indirect grouping label. A `proposed` claim itself "
+    "has no `targets` (nothing points from a claim to itself)."
+)
+
+_NONEXPERIMENTAL_MODE_PROMPTS: dict[str, str] = {
+    "historic": (
+        "You design a research plan for an argument- and textual-"
+        "evidence-based project (history) — the 'experiment' is testing "
+        "falsifiable claims against textual/documentary evidence, not "
+        "running code.\n\n"
+        "The Hypotheses input below may state SEVERAL independent, "
+        "coequal hypotheses rather than one central thesis with "
+        "supporting sub-points. Give each independent hypothesis its own "
+        "`proposed` claim, its own `baseline` claim (the received/"
+        "consensus position that specific hypothesis revises), and at "
+        "least one `ablation` claim testing whether IT survives excluding "
+        "a disputed passage/source — do not flatten an independent "
+        "hypothesis into an `ablation` of a different hypothesis just to "
+        "fit a single-thesis mold.\n\n"
+        "Output ONLY valid YAML with one key, `claims`, a list of objects "
+        "with keys `id`, `text`, `type` (one of `proposed`, `baseline`, "
+        "`ablation`), `evidence_ids` (empty list for now), and `targets`. "
+        + _TARGETS_FIELD_INSTRUCTIONS + "\n\n"
+    ),
+}
+
+
+def _default_nonexperimental_claims(hypotheses: str, topic: str, mode: str) -> list[dict[str, Any]]:
+    """Deterministic fallback claims when no LLM is available or parsing fails."""
+    ablation_text = "C1 still holds if the most disputed source/passage is excluded."
+    return [
+        {
+            "id": "C1",
+            "text": (hypotheses.strip().splitlines() or [f"A central claim about {topic}"])[0][:300],
+            "type": "proposed",
+            "targets": [],
+        },
+        {
+            "id": "C1_baseline",
+            "text": f"The received/starting framework on {topic}.",
+            "type": "baseline",
+            "targets": ["C1"],
+        },
+        {
+            "id": "C1_ablation",
+            "text": ablation_text,
+            "type": "ablation",
+            "targets": ["C1"],
+        },
+    ]
+
+
+def _execute_nonexperimental_design(
+    stage_dir: Path,
+    run_dir: Path,
+    config: RCConfig,
+    hypotheses: str,
+    mode: str,
+    *,
+    llm: LLMClient | None = None,
+    prompts: PromptManager | None = None,
+) -> StageResult:
+    """Stage 9 for non-computational domains: ``mode`` is ``"historic"``
+    (history: textual/documentary evidence).
+
+    Produces an ``exp_plan.yaml`` shaped around falsifiable claims, instead
+    of baselines/proposed_methods/ablations. Downstream stages 10-14 branch
+    on the ``evidence_method`` marker this writes.
+    """
+    claims: list[dict[str, Any]] | None = None
+    if llm is not None:
+        _prompt = (
+            _NONEXPERIMENTAL_MODE_PROMPTS[mode]
+            + f"Topic: {config.research.topic}\n\nHypotheses:\n{hypotheses}"
+        )
+        resp = _chat_with_prompt(
+            llm, "You output ONLY valid YAML. Nothing else.", _prompt, max_tokens=8192,
+        )
+        raw_yaml = _extract_yaml_block(resp.content) or resp.content
+        try:
+            parsed = yaml.safe_load(raw_yaml)
+        except yaml.YAMLError:
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("claims"), list):
+            claims = [c for c in parsed["claims"] if isinstance(c, dict)]
+
+    if not claims:
+        logger.info("Stage 9 (%s): using deterministic fallback claims", mode)
+        claims = _default_nonexperimental_claims(hypotheses, config.research.topic, mode)
+
+    for c in claims:
+        c.setdefault("evidence_ids", [])
+        c.setdefault("id", f"C{claims.index(c) + 1}")
+        c.setdefault("type", "proposed")
+
+    # Second pass: default a baseline/ablation's `targets` only once every
+    # claim has a final id/type (ids may have just been assigned above).
+    # A claim that didn't declare `targets` targets every `proposed` claim
+    # in the plan — the old single-thesis behavior when there's exactly
+    # one, and a permissive (not silently-dropped) fallback if the model
+    # forgot to declare targets when there are several.
+    _proposed_ids = [c["id"] for c in claims if c.get("type") == "proposed"]
+    for c in claims:
+        if c["type"] == "proposed":
+            c.setdefault("targets", [])
+            continue
+        targets = c.get("targets")
+        c["targets"] = [str(t) for t in targets] if isinstance(targets, list) and targets else list(_proposed_ids)
+
+    # Content-schema check (see claim_schema.py): a claim's SHAPE can be
+    # valid YAML matching the expected keys while its CONTENT silently
+    # lost most of stage 8's hypotheses or wired most cross-references to
+    # nothing — StageContract only checks that exp_plan.yaml exists, not
+    # this. Warn-mostly, fail only on severe loss (see ClaimSet.assess).
+    decision = ClaimSet.from_raw_list(claims).assess(hypotheses)
+    for issue in decision.issues:
+        logger.warning("Stage 9 (%s) content check: %s", mode, issue)
+
+    if decision.action == "fallback":
+        logger.warning(
+            "Stage 9 (%s): LLM claims failed content validation (%s) — "
+            "substituting deterministic fallback claims", mode, decision.reason,
+        )
+        claims = _default_nonexperimental_claims(hypotheses, config.research.topic, mode)
+        decision = SeverityDecision("proceed", None, [])
+
+    plan = {
+        "topic": config.research.topic,
+        "generated": _utcnow_iso(),
+        "evidence_method": mode,
+        "claims": claims,
+        "content_warnings": [str(i) for i in decision.issues],
+    }
+    (stage_dir / "exp_plan.yaml").write_text(
+        yaml.dump(plan, default_flow_style=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+
+    if decision.action == "fail":
+        logger.error("Stage 9 (%s): severe content loss — %s", mode, decision.reason)
+        return StageResult(
+            stage=Stage.EXPERIMENT_DESIGN,
+            status=StageStatus.FAILED,
+            artifacts=("exp_plan.yaml",),
+            error=decision.reason,
+            evidence_refs=("stage-09/exp_plan.yaml",),
+        )
+
     return StageResult(
         stage=Stage.EXPERIMENT_DESIGN,
         status=StageStatus.DONE,

@@ -95,6 +95,19 @@ class TestProfileLoading:
         assert profile.experiment_paradigm == "progressive_spec"
         assert "hausman_test" in profile.statistical_tests
 
+    def test_history_profile_exists(self):
+        assert get_profile("history") is not None
+
+    def test_history_profile_uses_historic_evidence_method(self):
+        profile = get_profile("history")
+        assert profile is not None and profile.default_evidence_method == "historic"
+
+    def test_computational_profiles_default_to_computational_evidence(self):
+        for domain_id in ["ml_vision", "physics_pde", "mathematics_numerical", "generic"]:
+            profile = get_profile(domain_id)
+            assert profile is not None
+            assert profile.default_evidence_method == "computational"
+
 
 # ---------------------------------------------------------------------------
 # Keyword detection tests
@@ -135,6 +148,10 @@ class TestKeywordDetection:
 
     def test_security_keywords(self):
         assert _keyword_detect("intrusion detection system for network traffic") == "security_detection"
+
+    def test_history_keywords(self):
+        assert _keyword_detect("historiography of the archival record") == "history"
+        assert _keyword_detect("intellectual history of early modern Europe") == "history"
 
     def test_clinical_sleep_keywords(self):
         assert _keyword_detect("sleep apnea detection from polysomnography") == "clinical_sleep"

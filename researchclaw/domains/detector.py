@@ -145,6 +145,15 @@ class DomainProfile:
     default_metric_key: str = ""
     default_metric_direction: str = ""
 
+    # Evidence method — how a claim in this domain gets tested:
+    #   "computational" (default) — code + a runnable experiment.
+    #   "historic" — textual/documentary evidence (close reading, archival
+    #                comparison, primary-source citation).
+    # Read by stage 9-14 branching to decide whether CODE_GENERATION/
+    # RESOURCE_PLANNING/EXPERIMENT_RUN run their normal implementation, or
+    # a no-op/evidence-collection variant.
+    default_evidence_method: str = "computational"
+
 
 # ---------------------------------------------------------------------------
 # Profile loading
@@ -192,6 +201,9 @@ def _load_profile(path: Path) -> DomainProfile:
         default_max_iterations=int(data.get("default_max_iterations", 0) or 0),
         default_metric_key=str(data.get("default_metric_key", "") or ""),
         default_metric_direction=str(data.get("default_metric_direction", "") or ""),
+        default_evidence_method=str(
+            data.get("default_evidence_method", "") or "computational"
+        ),
     )
 
 
@@ -384,6 +396,19 @@ _KEYWORD_RULES: list[tuple[list[str], str]] = [
     (["robot", "robotic", "control", "manipulation",
       "mujoco", "pybullet", "locomotion", "navigation"],
      "robotics_control"),
+
+    # History — archival/documentary-evidence-driven topics. Deliberately
+    # narrow: bare keyword matching on broader humanities vocabulary
+    # produced false positives against real, unrelated computational
+    # research topics that borrow the same jargon. Set `project.profile`
+    # explicitly for other non-computational domains instead of relying on
+    # detection.
+    (["historiography", "primary source", "historical record",
+      "intellectual history", "social history", "diplomatic history",
+      "history of ideas", "chronicle", "historical narrative",
+      "history of science", "medieval history", "ancient history",
+      "colonial history", "postcolonial history"],
+     "history"),
 ]
 
 
