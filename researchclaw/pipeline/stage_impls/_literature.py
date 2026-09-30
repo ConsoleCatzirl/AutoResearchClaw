@@ -14,6 +14,10 @@ import yaml
 from researchclaw.adapters import AdapterBundle
 from researchclaw.config import RCConfig
 from researchclaw.llm.client import LLMClient
+from researchclaw.literature.primary_sources import (
+    PRIMARY_SOURCE_YEAR_THRESHOLD,
+    search_primary_sources,
+)
 from researchclaw.pipeline._helpers import (
     StageResult,
     _build_fallback_queries,
@@ -483,6 +487,39 @@ def _execute_literature_collect(
                 logger.info("Stage 4: Injected %d seminal papers from seed library", _injected)
     except Exception:  # noqa: BLE001
         logger.debug("Seminal paper injection skipped", exc_info=True)
+
+    # --- Primary-source acquisition (only when the search window reaches
+    # back before the public-domain cutoff, see literature/primary_sources) ---
+    # OpenAlex/CrossRef/etc. only index secondary scholarship; for pre-1970
+    # topics the primary texts themselves (public-domain works, archival
+    # editions) live in Project Gutenberg and the Internet Archive. Reuse the
+    # short queries Stage 3 extracted (a long raw topic is rejected by
+    # Gutendex with HTTP 414), capped so a long query list doesn't multiply
+    # this stage's external request count.
+    _PRIMARY_SOURCE_QUERY_CAP = 10
+    _primary_year_min = year_min or 0  # null / 0 = unrestricted
+    if _primary_year_min < PRIMARY_SOURCE_YEAR_THRESHOLD:
+        try:
+            _existing_titles = {c.get("title", "").lower() for c in candidates}
+            _injected_primary = 0
+            for _pq in queries[:_PRIMARY_SOURCE_QUERY_CAP]:
+                for p in search_primary_sources(_pq, year_min=_primary_year_min, limit=3):
+                    if p.title.lower() in _existing_titles:
+                        continue
+                    d = p.to_dict()
+                    d["collected_at"] = _utcnow_iso()
+                    d["source_kind"] = "primary"
+                    candidates.append(d)
+                    _existing_titles.add(p.title.lower())
+                    _injected_primary += 1
+            if _injected_primary:
+                logger.info(
+                    "Stage 4: Injected %d primary source(s) from Project "
+                    "Gutenberg / Internet Archive",
+                    _injected_primary,
+                )
+        except Exception:  # noqa: BLE001
+            logger.debug("Primary-source acquisition skipped", exc_info=True)
 
     # --- Fallback: LLM-generated candidates ---
     if not candidates and llm is not None:
