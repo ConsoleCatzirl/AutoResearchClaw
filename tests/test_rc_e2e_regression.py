@@ -129,18 +129,26 @@ class TestDegradationChain:
             "test degradation", "semantic_scholar", 20, cached, cache_base=tmp_path
         )
 
-        with patch(
-            "researchclaw.literature.search.search_semantic_scholar",
-            side_effect=RuntimeError("API down"),
-        ):
-            with patch(
+        with (
+            patch(
+                "researchclaw.literature.search.search_openalex",
+                side_effect=RuntimeError("API down"),
+            ),
+            patch(
+                "researchclaw.literature.search.search_crossref",
+                side_effect=RuntimeError("API down"),
+            ),
+            patch(
+                "researchclaw.literature.search.search_semantic_scholar",
+                side_effect=RuntimeError("API down"),
+            ),
+            patch(
                 "researchclaw.literature.search.search_arxiv",
                 side_effect=RuntimeError("API down"),
-            ):
-                with patch(
-                    "researchclaw.literature.cache._DEFAULT_CACHE_DIR", tmp_path
-                ):
-                    papers = search_papers("test degradation", limit=20)
+            ),
+            patch("researchclaw.literature.cache._DEFAULT_CACHE_DIR", tmp_path),
+        ):
+            papers = search_papers("test degradation", limit=20)
 
         assert len(papers) >= 1
         assert any(p.title == "Cached Paper" for p in papers)
@@ -148,23 +156,29 @@ class TestDegradationChain:
     def test_search_empty_on_total_failure(self, tmp_path: Path) -> None:
         from researchclaw.literature.search import search_papers
 
-        with patch(
-            "researchclaw.literature.search.search_openalex",
-            side_effect=RuntimeError("API down"),
-        ):
-            with patch(
+        with (
+            patch(
+                "researchclaw.literature.search.search_openalex",
+                side_effect=RuntimeError("API down"),
+            ),
+            patch(
+                "researchclaw.literature.search.search_crossref",
+                side_effect=RuntimeError("API down"),
+            ),
+            patch(
                 "researchclaw.literature.search.search_semantic_scholar",
                 side_effect=RuntimeError("API down"),
-            ):
-                with patch(
-                    "researchclaw.literature.search.search_arxiv",
-                    side_effect=RuntimeError("API down"),
-                ):
-                    with patch(
-                        "researchclaw.literature.cache._DEFAULT_CACHE_DIR",
-                        tmp_path / "empty-cache",
-                    ):
-                        papers = search_papers("no results query", limit=20)
+            ),
+            patch(
+                "researchclaw.literature.search.search_arxiv",
+                side_effect=RuntimeError("API down"),
+            ),
+            patch(
+                "researchclaw.literature.cache._DEFAULT_CACHE_DIR",
+                tmp_path / "empty-cache",
+            ),
+        ):
+            papers = search_papers("no results query", limit=20)
 
         assert papers == []
 

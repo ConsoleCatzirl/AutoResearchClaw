@@ -72,10 +72,11 @@ llm:
   #   - "mistral"
 
 literature_search:
-  # Stage 4 academic search backends. Defaults preserve the current
-  # OpenAlex -> Semantic Scholar -> arXiv order.
+  # Stage 4 academic search backends, queried in this order.
+  # CrossRef (no key needed) adds strong DOI/humanities coverage.
   sources:
     - "openalex"
+    - "crossref"
     - "semantic_scholar"
     - "arxiv"
   max_results_per_query: 40

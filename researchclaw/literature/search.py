@@ -1,10 +1,10 @@
 """Unified literature search with deduplication.
 
-Combines results from OpenAlex, Semantic Scholar, and arXiv,
+Combines results from OpenAlex, CrossRef, Semantic Scholar, and arXiv,
 deduplicates by DOI → arXiv ID → fuzzy title match, and returns
 a merged list sorted by citation count (descending).
 
-Source priority: OpenAlex (most generous limits) → Semantic Scholar → arXiv.
+Source priority: OpenAlex (most generous limits) → CrossRef → Semantic Scholar → arXiv.
 If any source hits rate limits, remaining sources compensate automatically.
 
 Public API
@@ -25,15 +25,17 @@ import urllib.error
 from typing import cast
 
 from researchclaw.literature.arxiv_client import search_arxiv
+from researchclaw.literature.crossref_client import search_crossref
 from researchclaw.literature.models import Author, Paper
 from researchclaw.literature.openalex_client import search_openalex
 from researchclaw.literature.semantic_scholar import search_semantic_scholar
 
 logger = logging.getLogger(__name__)
 
-# OpenAlex first (10K/day), then S2 (1K/5min), then arXiv (1/3s) — least
-# pressure on the most restrictive API.
-_DEFAULT_SOURCES = ("openalex", "semantic_scholar", "arxiv")
+# OpenAlex first (10K/day, broadest coverage), then CrossRef (no key,
+# ~50/s polite, strong humanities/DOI metadata), then S2 (1K/5min), then
+# arXiv (1 req/3s) — least pressure on the most restrictive APIs.
+_DEFAULT_SOURCES = ("openalex", "crossref", "semantic_scholar", "arxiv")
 
 
 CacheGet = Callable[[str, str, int], list[dict[str, object]] | None]
@@ -94,6 +96,9 @@ def _dicts_to_papers(dicts: list[dict[str, object]]) -> list[Paper]:
                     arxiv_id=str(d.get("arxiv_id", "")),
                     url=str(d.get("url", "")),
                     source=str(d.get("source", "")),
+                    categories=tuple(
+                        str(c) for c in cast(list[object], d.get("categories") or [])
+                    ),
                 )
             )
         except (KeyError, TypeError, ValueError):
@@ -121,7 +126,7 @@ def search_papers(
     limit:
         Maximum results *per source*.
     sources:
-        Which backends to query.  Default: both S2 and arXiv.
+        Which backends to query.  Default: OpenAlex, CrossRef, S2 and arXiv.
     year_min:
         If >0, pass to backends that support year filtering.
     deduplicate:
@@ -195,6 +200,14 @@ def search_papers(
                 cache_put(query, "arxiv", limit, _papers_to_dicts(papers))
                 source_stats["arxiv"] = len(papers)
                 logger.info("arXiv returned %d papers for %r", len(papers), query)
+
+            elif src_lower == "crossref":
+                papers = search_crossref(query, limit=limit, year_min=year_min)
+                all_papers.extend(papers)
+                cache_put(query, "crossref", limit, _papers_to_dicts(papers))
+                source_stats["crossref"] = len(papers)
+                logger.info("CrossRef returned %d papers for %r", len(papers), query)
+                time.sleep(0.1)
 
             else:
                 logger.warning("Unknown literature source: %s (skipped)", src)

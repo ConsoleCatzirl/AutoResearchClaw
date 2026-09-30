@@ -246,6 +246,7 @@ def test_rcconfig_from_dict_uses_default_literature_search(tmp_path: Path):
     assert isinstance(config.literature_search, LiteratureSearchConfig)
     assert config.literature_search.sources == (
         "openalex",
+        "crossref",
         "semantic_scholar",
         "arxiv",
     )

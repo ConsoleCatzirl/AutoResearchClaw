@@ -47,7 +47,12 @@ class Paper:
     doi: str = ""
     arxiv_id: str = ""
     url: str = ""
-    source: str = ""  # "semantic_scholar" | "arxiv"
+    source: str = ""  # "semantic_scholar" | "arxiv" | "openalex" | "crossref"
+    # Subject categories — arXiv uses these natively (cs.CL, q-bio.NC, …);
+    # CrossRef populates them from its broad subject list. Empty when the
+    # source does not expose category metadata. arXiv's primary category is
+    # also stored in ``venue`` for backward compatibility.
+    categories: tuple[str, ...] = ()
     _bibtex_override: str = field(default="", repr=False)
 
     # ------------------------------------------------------------------
@@ -171,6 +176,7 @@ class Paper:
             "arxiv_id": self.arxiv_id,
             "url": self.url,
             "source": self.source,
+            "categories": list(self.categories),
             "cite_key": self.cite_key,
         }
 

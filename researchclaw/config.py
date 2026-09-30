@@ -234,7 +234,7 @@ class LlmConfig:
 class LiteratureSearchConfig:
     """Configuration for Stage 4 academic literature search backends."""
 
-    sources: tuple[str, ...] = ("openalex", "semantic_scholar", "arxiv")
+    sources: tuple[str, ...] = ("openalex", "crossref", "semantic_scholar", "arxiv")
     max_results_per_query: int = 40
     inter_query_delay_sec: float = 1.5
     openalex_email: str = "researchclaw@users.noreply.github.com"
