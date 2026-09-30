@@ -119,6 +119,8 @@ def search_papers(
     s2_api_key: str = "",
     openalex_email: str = "",
     openalex_api_key: str = "",
+    openalex_concept_ids: tuple[str, ...] = (),
+    arxiv_categories: tuple[str, ...] = (),
 ) -> list[Paper]:
     """Search multiple academic sources and return deduplicated results.
 
@@ -140,6 +142,15 @@ def search_papers(
         Optional OpenAlex mailto value.
     openalex_api_key:
         Optional OpenAlex API key.
+    openalex_concept_ids:
+        OpenAlex concept IDs (e.g. ``("C138885662",)`` for Philosophy) used
+        ONLY for the openalex backend; OR-combined. Empty = no filter.
+    arxiv_categories:
+        Tuple of arXiv categories (e.g. ``("cs.CL", "q-bio.NC")``) used
+        ONLY for the arxiv backend. When non-empty, the dispatched query
+        becomes ``(<query>) AND (cat:X OR cat:Y …)`` so arXiv's server
+        applies the category restriction at fetch time. Empty = no
+        category filter (default).
 
     Returns
     -------
@@ -154,16 +165,31 @@ def search_papers(
     source_stats: dict[str, int] = {}  # track per-source counts
     cache_hits = 0
 
+    # Suffix per-source cache keys with the filter so different filter
+    # sets don't collide on the same query+limit.
+    openalex_cache_source = "openalex" + (
+        ":" + "|".join(openalex_concept_ids) if openalex_concept_ids else ""
+    )
+    arxiv_cache_source = "arxiv" + (
+        ":" + "|".join(arxiv_categories) if arxiv_categories else ""
+    )
+
     for src in sources:
         src_lower = src.lower().replace("-", "_").replace(" ", "_")
-        cache_source = (
-            "semantic_scholar" if src_lower in ("semantic_scholar", "s2") else src_lower
-        )
+        if src_lower == "openalex":
+            cache_source = openalex_cache_source
+        elif src_lower in ("semantic_scholar", "s2"):
+            cache_source = "semantic_scholar"
+        elif src_lower == "arxiv":
+            cache_source = arxiv_cache_source
+        else:
+            cache_source = src_lower
         try:
             if src_lower == "openalex":
                 openalex_kwargs: dict[str, object] = {
                     "limit": limit,
                     "year_min": year_min,
+                    "concept_ids": openalex_concept_ids,
                 }
                 if openalex_email:
                     openalex_kwargs["email"] = openalex_email
@@ -174,7 +200,7 @@ def search_papers(
                     **openalex_kwargs,
                 )
                 all_papers.extend(papers)
-                cache_put(query, "openalex", limit, _papers_to_dicts(papers))
+                cache_put(query, openalex_cache_source, limit, _papers_to_dicts(papers))
                 source_stats["openalex"] = len(papers)
                 logger.info(
                     "OpenAlex returned %d papers for %r", len(papers), query
@@ -198,11 +224,18 @@ def search_papers(
                 time.sleep(1.0)
 
             elif src_lower == "arxiv":
-                papers = search_arxiv(query, limit=limit, year_min=year_min)
+                # Category restriction is applied at the query level: arXiv
+                # accepts `cat:cs.CL` field syntax with boolean OR/AND.
+                if arxiv_categories:
+                    cat_clause = " OR ".join(f"cat:{c}" for c in arxiv_categories)
+                    arxiv_query = f"({query}) AND ({cat_clause})"
+                else:
+                    arxiv_query = query
+                papers = search_arxiv(arxiv_query, limit=limit, year_min=year_min)
                 all_papers.extend(papers)
-                cache_put(query, "arxiv", limit, _papers_to_dicts(papers))
+                cache_put(arxiv_query, arxiv_cache_source, limit, _papers_to_dicts(papers))
                 source_stats["arxiv"] = len(papers)
-                logger.info("arXiv returned %d papers for %r", len(papers), query)
+                logger.info("arXiv returned %d papers for %r", len(papers), arxiv_query)
 
             elif src_lower == "crossref":
                 papers = search_crossref(query, limit=limit, year_min=year_min)
@@ -284,6 +317,8 @@ def search_papers_multi_query(
     openalex_email: str = "",
     openalex_api_key: str = "",
     inter_query_delay: float = 1.5,
+    openalex_concept_ids: tuple[str, ...] = (),
+    arxiv_categories: tuple[str, ...] = (),
 ) -> list[Paper]:
     """Run multiple queries and return deduplicated union.
 
@@ -303,6 +338,8 @@ def search_papers_multi_query(
             openalex_email=openalex_email,
             openalex_api_key=openalex_api_key,
             deduplicate=False,  # we dedup globally below
+            openalex_concept_ids=openalex_concept_ids,
+            arxiv_categories=arxiv_categories,
         )
         all_papers.extend(results)
         logger.info("Query %d/%d %r → %d papers", i + 1, len(queries), q, len(results))

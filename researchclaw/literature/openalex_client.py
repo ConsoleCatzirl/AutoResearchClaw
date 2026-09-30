@@ -51,6 +51,7 @@ def search_openalex(
     *,
     limit: int = 20,
     year_min: int = 0,
+    concept_ids: tuple[str, ...] = (),
     email: str = _POLITE_EMAIL,
     api_key: str = "",
 ) -> list[Paper]:
@@ -64,6 +65,11 @@ def search_openalex(
         Maximum number of results (capped at 50).
     year_min:
         If >0, restrict to papers published in this year or later.
+    concept_ids:
+        If non-empty, restrict to works tagged with any of these OpenAlex
+        concept IDs (OR-combined). Common IDs: ``C41008148`` (Computer science),
+        ``C138885662`` (Philosophy). This is the highest-precision filter
+        OpenAlex offers — use it to suppress cross-domain noise.
     email:
         Polite pool email for higher rate limits.
     api_key:
@@ -90,6 +96,9 @@ def search_openalex(
     filters = []
     if year_min > 0:
         filters.append(f"from_publication_date:{year_min}-01-01")
+    if concept_ids:
+        # OpenAlex filter syntax: `concepts.id:C123|C456` is OR-combined
+        filters.append("concepts.id:" + "|".join(concept_ids))
 
     params: dict[str, str] = {
         "search": query,

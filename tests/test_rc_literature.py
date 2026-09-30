@@ -650,6 +650,56 @@ class TestArxivCircuitBreaker:
         papers = search_arxiv("test", limit=5)
         assert papers == []
 
+    def test_empty_page_does_not_trip_breaker(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """``UnexpectedEmptyPageError`` = zero hits, NOT a backend failure.
+
+        Regression test for the bug where narrow ``cat:``-filtered queries
+        producing legitimate zero-hit responses opened the circuit breaker
+        after 3 consecutive trips, causing all subsequent arXiv queries in
+        the same run to fast-fail.
+        """
+        import types
+        from researchclaw.literature import arxiv_client
+
+        _fake_arxiv = types.ModuleType("arxiv")
+
+        class _FakeHTTPError(Exception):
+            pass
+
+        class _FakeUnexpectedEmptyPageError(Exception):
+            pass
+
+        _fake_arxiv.HTTPError = _FakeHTTPError
+        _fake_arxiv.UnexpectedEmptyPageError = _FakeUnexpectedEmptyPageError
+        _fake_arxiv.SortCriterion = MagicMock()
+        _fake_arxiv.SortOrder = MagicMock()
+        _fake_arxiv.Search = MagicMock()
+        monkeypatch.setattr(
+            "researchclaw.literature.arxiv_client.arxiv", _fake_arxiv,
+        )
+
+        mock_client = MagicMock()
+        mock_client.results.side_effect = _FakeUnexpectedEmptyPageError(
+            "empty page"
+        )
+        monkeypatch.setattr(
+            "researchclaw.literature.arxiv_client._get_client",
+            lambda: mock_client,
+        )
+        arxiv_client._reset_circuit_breaker()
+
+        # Five consecutive zero-hit queries — would have tripped the
+        # breaker pre-fix (threshold is 3 consecutive failures).
+        for _ in range(5):
+            assert search_arxiv("zero-hit query", limit=5) == []
+
+        # Breaker must remain CLOSED; subsequent calls must still be allowed.
+        assert arxiv_client._cb_state == arxiv_client._CB_CLOSED
+        assert arxiv_client._cb_trip_count == 0
+        assert arxiv_client._cb_should_allow() is True
+
 
 # ──────────────────────────────────────────────────────────────────────
 # OpenAlex client tests
@@ -688,7 +738,6 @@ SAMPLE_OPENALEX_RESPONSE = {
         }
     ]
 }
-
 
 class TestOpenAlex:
     def test_parse_openalex_response(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -954,3 +1003,115 @@ class TestS2RetrySleepBudget:
         assert delays, "expected backoff sleeps between attempts"
         assert delays == sorted(delays), "backoff should be non-decreasing"
         assert all(d > 0 for d in delays)
+
+
+class TestOpenAlexConceptFilter:
+    """Verify the concept_ids parameter lands in the OpenAlex API URL."""
+
+    def _stub_urlopen(self, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+        """Patch urlopen to capture the URL and return an empty results body."""
+        captured: dict[str, str] = {}
+        empty = json.dumps({"results": []}).encode("utf-8")
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = empty
+        mock_resp.__enter__ = lambda s: s
+        mock_resp.__exit__ = MagicMock(return_value=False)
+
+        def _fake_urlopen(req_or_url: Any, *_a: Any, **_kw: Any) -> Any:
+            # urllib calls with either a Request object or a bare URL string
+            captured["url"] = (
+                req_or_url.full_url
+                if hasattr(req_or_url, "full_url")
+                else req_or_url
+            )
+            return mock_resp
+
+        monkeypatch.setattr(
+            "researchclaw.literature.openalex_client.urllib.request.urlopen",
+            _fake_urlopen,
+        )
+        monkeypatch.setattr(
+            "researchclaw.literature.openalex_client.time.sleep", lambda _: None,
+        )
+        return captured
+
+    def test_no_concept_ids_omits_filter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from researchclaw.literature.openalex_client import search_openalex
+
+        captured = self._stub_urlopen(monkeypatch)
+        _ = search_openalex("register variation", limit=5)
+        assert "concepts.id" not in captured["url"]
+
+    def test_concept_ids_appear_in_filter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from researchclaw.literature.openalex_client import search_openalex
+
+        captured = self._stub_urlopen(monkeypatch)
+        _ = search_openalex(
+            "register variation",
+            limit=5,
+            concept_ids=("C41008148", "C138885662"),
+        )
+        # OpenAlex syntax: pipe-separated OR within a single filter clause.
+        # urlencode escapes the pipe as %7C.
+        assert "concepts.id" in captured["url"]
+        assert "C41008148" in captured["url"]
+        assert "C138885662" in captured["url"]
+
+    def test_concept_ids_combine_with_year_min(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from researchclaw.literature.openalex_client import search_openalex
+
+        captured = self._stub_urlopen(monkeypatch)
+        _ = search_openalex(
+            "register variation",
+            limit=5,
+            year_min=1985,
+            concept_ids=("C41008148",),
+        )
+        # Both filter clauses must coexist (urlencoded comma is %2C)
+        assert "from_publication_date" in captured["url"]
+        assert "concepts.id" in captured["url"]
+        assert "1985" in captured["url"]
+
+
+class TestSearchPapersFilters:
+    """search_papers forwards OpenAlex concept / arXiv category filters and
+    keeps filtered results out of the unfiltered cache entries."""
+
+    def test_concept_ids_forwarded_with_isolated_cache_key(self, tmp_path: Any) -> None:
+        from researchclaw.literature.search import search_papers
+
+        with patch(
+            "researchclaw.literature.search.search_openalex", return_value=[]
+        ) as oa, patch(
+            "researchclaw.literature.search.time.sleep"
+        ), patch(
+            "researchclaw.literature.cache._DEFAULT_CACHE_DIR", tmp_path
+        ):
+            search_papers(
+                "q", sources=("openalex",), openalex_concept_ids=("C41008148", "C138885662")
+            )
+            from researchclaw.literature.cache import get_cached
+
+            assert oa.call_args.kwargs["concept_ids"] == ("C41008148", "C138885662")
+            assert get_cached("q", "openalex:C41008148|C138885662", 20) is not None
+            assert get_cached("q", "openalex", 20) is None
+
+    def test_arxiv_categories_restrict_query(self, tmp_path: Any) -> None:
+        from researchclaw.literature.search import search_papers
+
+        with patch(
+            "researchclaw.literature.search.search_arxiv", return_value=[]
+        ) as ax, patch("researchclaw.literature.search.time.sleep"), patch(
+            "researchclaw.literature.cache._DEFAULT_CACHE_DIR", tmp_path
+        ):
+            search_papers(
+                "q", sources=("arxiv",), arxiv_categories=("cs.CL", "q-bio.NC")
+            )
+
+        assert ax.call_args.args[0] == "(q) AND (cat:cs.CL OR cat:q-bio.NC)"

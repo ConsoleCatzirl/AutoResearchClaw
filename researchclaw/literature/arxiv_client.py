@@ -195,8 +195,14 @@ def search_arxiv(
         logger.warning("arXiv HTTP error: %s", exc)
         _cb_on_failure()
     except arxiv.UnexpectedEmptyPageError:
-        logger.warning("arXiv returned unexpected empty page for %r", query)
-        _cb_on_failure()
+        # The arxiv library raises this whenever a results page comes back
+        # empty — including the legitimate "this query has zero hits" case.
+        # Treat it as a successful empty response: do NOT trip the breaker.
+        # (Previously this counted as a failure, so a few legitimately-empty
+        # queries in a burst — e.g. narrow cat:-filtered ones — would open
+        # the breaker and fast-fail every subsequent query in the run.)
+        logger.info("arXiv returned no results for %r", query)
+        _cb_on_success()
     except Exception as exc:  # noqa: BLE001
         logger.warning("arXiv search failed: %s", exc)
         _cb_on_failure()
@@ -315,8 +321,9 @@ def _convert_result(result: arxiv.Result) -> Paper:
     # DOI
     doi = result.doi or ""
 
-    # Primary category as venue
+    # Primary category as venue (back-compat); full list in `categories`.
     venue = result.primary_category or ""
+    categories = tuple(result.categories or ())
 
     # Prefer HTML abstract URL
     url = f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id else result.entry_id
@@ -333,4 +340,5 @@ def _convert_result(result: arxiv.Result) -> Paper:
         arxiv_id=arxiv_id,
         url=url,
         source="arxiv",
+        categories=categories,
     )
