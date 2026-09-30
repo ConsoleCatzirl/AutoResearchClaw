@@ -561,6 +561,25 @@ class ExperimentRepairConfig:
 
 
 @dataclass(frozen=True)
+class DerivationRefineConfig:
+    """Stage 13 (ITERATIVE_REFINE) repair loop for non-computational
+    (``evidence_method: derived``) papers — the analogue of
+    ``ExperimentRepairConfig`` for a paper with no code to re-run.
+
+    When Stage 12's ``claim_schema.assess_derivation()`` flags a
+    `baseline`/`ablation` claim as vacuous (declared but never actually
+    depended on by any derivation step), Stage 13 re-derives up to
+    ``max_cycles`` times, each attempt targeting only the still-vacuous
+    premises, before accepting whatever remains. Historic-mode papers
+    have no premise-dependency graph for this check to apply to, so this
+    config has no effect there.
+    """
+
+    enabled: bool = True
+    max_cycles: int = 5
+
+
+@dataclass(frozen=True)
 class CliAgentConfig:
     """CLI-based code generation backend for Stages 10 & 13.
 
@@ -602,6 +621,7 @@ class ExperimentConfig:
     benchmark_agent: BenchmarkAgentConfig = field(default_factory=BenchmarkAgentConfig)
     figure_agent: FigureAgentConfig = field(default_factory=FigureAgentConfig)
     repair: ExperimentRepairConfig = field(default_factory=ExperimentRepairConfig)
+    derivation_refine: DerivationRefineConfig = field(default_factory=DerivationRefineConfig)
     cli_agent: CliAgentConfig = field(default_factory=CliAgentConfig)
 
 
@@ -1162,6 +1182,21 @@ def validate_config(
     ):
         errors.append(f"Invalid experiment.cli_agent.provider: {cli_agent_provider}")
 
+    topic_for_signal = _get_by_path(data, "research.topic")
+    profile_for_signal = _get_by_path(data, "project.profile")
+    if not _is_blank(topic_for_signal) and _is_blank(profile_for_signal):
+        from researchclaw.domains.detector import philosophy_topic_signal
+
+        hits = philosophy_topic_signal(str(topic_for_signal))
+        if hits:
+            warnings.append(
+                f"Topic looks philosophy-flavored ({', '.join(hits[:3])}) but "
+                "project.profile is unset. Philosophy/theory topics are not "
+                'auto-detected — set project.profile: "theory" explicitly if '
+                "this is a philosophy paper, or the pipeline will silently "
+                "fall back to a computational profile."
+            )
+
     kb_root_raw = _get_by_path(data, "knowledge_base.root")
     if check_paths and not _is_blank(kb_root_raw) and project_root is not None:
         kb_root = project_root / str(kb_root_raw)
@@ -1412,6 +1447,7 @@ def _parse_experiment_config(data: dict[str, Any]) -> ExperimentConfig:
         ),
         figure_agent=_parse_figure_agent_config(data.get("figure_agent") or {}),
         repair=_parse_experiment_repair_config(data.get("repair") or {}),
+        derivation_refine=_parse_derivation_refine_config(data.get("derivation_refine") or {}),
         cli_agent=_parse_cli_agent_config(data.get("cli_agent") or {}),
     )
 
@@ -1465,6 +1501,15 @@ def _parse_experiment_repair_config(data: dict[str, Any]) -> ExperimentRepairCon
         min_conditions=_safe_int(data.get("min_conditions"), 2),
         use_opencode=bool(data.get("use_opencode", True)),
         timeout_sec_per_cycle=_safe_int(data.get("timeout_sec_per_cycle"), 600),
+    )
+
+
+def _parse_derivation_refine_config(data: dict[str, Any]) -> DerivationRefineConfig:
+    if not data:
+        return DerivationRefineConfig()
+    return DerivationRefineConfig(
+        enabled=bool(data.get("enabled", True)),
+        max_cycles=_safe_int(data.get("max_cycles"), 5),
     )
 
 

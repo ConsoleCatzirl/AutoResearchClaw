@@ -43,7 +43,7 @@ def _execute_result_analysis(
     # ── Non-computational bypass ──────────────────────────────────────────
     from researchclaw.pipeline._domain import resolve_evidence_method
     _evidence_method_14 = resolve_evidence_method(config, run_dir)
-    if _evidence_method_14 == "historic":
+    if _evidence_method_14 in ("derived", "historic"):
         return _execute_nonexperimental_result_analysis(stage_dir, run_dir, config, _evidence_method_14, llm=llm)
     # ── End non-computational bypass ───────────────────────────────────────
 
@@ -1156,7 +1156,9 @@ def _execute_nonexperimental_result_analysis(
     analysis.md.
 
     ``mode="historic"`` weighs quotes for/against each claim (verdicts:
-    supported/refuted/mixed/inconclusive).
+    supported/refuted/mixed/inconclusive). ``mode="derived"`` assesses
+    whether the derivation actually establishes each claim (verdicts:
+    established/gap_identified/assumption_dependent).
 
     Mirrors the numeric path's split — stage 12 gathers raw evidence, stage
     14 aggregates it into the artifact ``verified_registry.py`` and the
@@ -1173,6 +1175,98 @@ def _execute_nonexperimental_result_analysis(
                 evidence_data = {}
 
     claims = evidence_data.get("claims") if isinstance(evidence_data.get("claims"), list) else []
+
+    if mode == "derived":
+        derivation_items = (
+            evidence_data.get("derivation_items")
+            if isinstance(evidence_data.get("derivation_items"), list) else []
+        )
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            cid = claim.get("id")
+            _steps = [
+                d for d in derivation_items
+                if isinstance(d, dict) and cid in (d.get("claim_ids") or [])
+            ]
+            claim["evidence_ids"] = [d.get("id") for d in _steps]
+            if not _steps:
+                claim["verdict"] = "gap_identified"
+            elif any(str(dep).startswith("premise:") for d in _steps for dep in (d.get("depends_on") or [])):
+                claim["verdict"] = "assumption_dependent"
+            else:
+                claim["verdict"] = "established"
+
+        experiment_summary = {
+            "evidence_method": "derived",
+            "claims": claims,
+            "derivation_items": derivation_items,
+            "metrics_summary": {},
+            "condition_summaries": {},
+            "best_run": {"status": "completed", "metrics": {}},
+            "generated": _utcnow_iso(),
+        }
+        (stage_dir / "experiment_summary.json").write_text(
+            json.dumps(experiment_summary, indent=2), encoding="utf-8"
+        )
+
+        analysis_md: str | None = None
+        if llm is not None and claims:
+            _claims_summary = "\n".join(
+                f"- {c.get('id')} ({c.get('type')}, verdict={c.get('verdict')}): {c.get('text')}"
+                for c in claims if isinstance(c, dict)
+            )
+            _derivation_summary = "\n".join(
+                f"- {d.get('id')}: {d.get('statement', '')} ({d.get('justification', '')})"
+                for d in derivation_items if isinstance(d, dict)
+            )
+            try:
+                resp = _chat_with_prompt(
+                    llm,
+                    "You write the analysis section of a theory research "
+                    "project: walk through the derivation for each claim, "
+                    "state whether it is fully established, depends on an "
+                    "assumption, or has a gap, and discuss the implications.",
+                    (
+                        f"Topic: {config.research.topic}\n\n"
+                        f"Claims and verdicts:\n{_claims_summary}\n\n"
+                        f"Derivation steps:\n{_derivation_summary}\n\n"
+                        "Respond with the analysis content itself, in markdown, as "
+                        "the entire text of your reply — a section per claim "
+                        "walking through its derivation and verdict, then a "
+                        "concluding assessment of whether the overall proposition "
+                        "holds. This is a single non-interactive text-completion "
+                        "call: there is no document, artifact, or file for you to "
+                        "create, open, or link to, and no further turn to continue "
+                        "the work in — the markdown you return now is used verbatim "
+                        "as the complete analysis."
+                    ),
+                    retries=1,
+                )
+                analysis_md = resp.content
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "Stage 14 (derived): analysis.md LLM call failed or looked "
+                    "degenerate after retry — falling back to the deterministic "
+                    "per-claim listing."
+                )
+
+        if not analysis_md:
+            lines = ["# Result Analysis\n", f"Topic: {config.research.topic}\n"]
+            for c in claims:
+                if not isinstance(c, dict):
+                    continue
+                lines.append(f"\n## {c.get('id')} ({c.get('type')})\n{c.get('text')}\n")
+                lines.append(f"Verdict: **{c.get('verdict')}** — {len(c.get('evidence_ids') or [])} derivation step(s).\n")
+            analysis_md = "\n".join(lines)
+
+        (stage_dir / "analysis.md").write_text(analysis_md, encoding="utf-8")
+        return StageResult(
+            stage=Stage.RESULT_ANALYSIS,
+            status=StageStatus.DONE,
+            artifacts=("analysis.md", "experiment_summary.json"),
+            evidence_refs=("stage-14/analysis.md",),
+        )
 
     # mode == "historic"
     evidence_items = (
@@ -1290,7 +1384,7 @@ def _execute_research_decision(
     # ── Non-computational bypass ──────────────────────────────────────────
     from researchclaw.pipeline._domain import resolve_evidence_method
     _evidence_method_15 = resolve_evidence_method(config, run_dir)
-    if _evidence_method_15 == "historic":
+    if _evidence_method_15 in ("derived", "historic"):
         return _execute_nonexperimental_research_decision(
             stage_dir, run_dir, config, _evidence_method_15, llm=llm, prompts=prompts,
         )
@@ -1500,9 +1594,9 @@ def _execute_nonexperimental_research_decision(
     the claim-derivation verdicts Stage 14 already computed, not the numeric
     path's seed/baseline/metric criteria — those presuppose a runnable
     experiment with numeric conditions and are structurally unsatisfiable
-    for a documentary-evidence paper. Left unbranched, the
+    for a derivation or documentary-evidence paper. Left unbranched, the
     numeric path's automated `no_conditions` diagnosis and its "baseline"/
-    "seed"/"metric" text-scan quality check both fire on every
+    "seed"/"metric" text-scan quality check both fire on every derived/
     historic paper regardless of actual quality, and the model can end up
     inventing its own escape narrative (e.g. a PROCEED premised on "2+
     REFINE cycles already spent" when zero had actually run) rather than
@@ -1518,22 +1612,43 @@ def _execute_nonexperimental_research_decision(
     claims = exp_summary.get("claims") if isinstance(exp_summary.get("claims"), list) else []
     proposed = [c for c in claims if isinstance(c, dict) and c.get("type") == "proposed"]
 
-    _refuted = [c.get("id") for c in proposed if c.get("verdict") == "refuted"]
-    _mixed = [c.get("id") for c in proposed if c.get("verdict") == "mixed"]
-    _inconclusive = [c.get("id") for c in proposed if c.get("verdict") == "inconclusive"]
-    _supported = [c.get("id") for c in proposed if c.get("verdict") == "supported"]
-    _criteria_hint = (
-        "\n\n## EVIDENCE VERDICT SUMMARY (from Stage 14 — this is a "
-        "documentary-evidence history paper; there are no seeds, "
-        "metrics, or numeric baselines to check)\n"
-        f"Proposed claims: {len(proposed)}. "
-        f"supported: {_supported or 'none'}, mixed: {_mixed or 'none'}, "
-        f"inconclusive: {_inconclusive or 'none'}, refuted: {_refuted or 'none'}.\n"
-        "A refuted claim is the only case that structurally warrants "
-        "PIVOT. An inconclusive or mixed claim warrants REFINE only if "
-        "more/better documentary evidence is plausibly available — "
-        "otherwise PROCEED with it stated as a limitation.\n"
-    )
+    if mode == "derived":
+        _gap = [c.get("id") for c in proposed if c.get("verdict") == "gap_identified"]
+        _assumption = [c.get("id") for c in proposed if c.get("verdict") == "assumption_dependent"]
+        _established = [c.get("id") for c in proposed if c.get("verdict") == "established"]
+        _criteria_hint = (
+            "\n\n## DERIVATION VERDICT SUMMARY (from Stage 14 — this is a "
+            "derived/theory paper; there are no seeds, metrics, or numeric "
+            "baselines to check)\n"
+            f"Proposed claims: {len(proposed)}. "
+            f"established: {_established or 'none'}, "
+            f"assumption_dependent: {_assumption or 'none'}, "
+            f"gap_identified: {_gap or 'none'}.\n"
+            "A gap_identified claim has NO derivation step supporting it at "
+            "all — that is the only case that structurally warrants REFINE "
+            "(re-derive the missing link) or, if re-deriving cannot "
+            "plausibly close it, PIVOT. An assumption_dependent claim "
+            "already has a valid derivation chain resting on a named, "
+            "checkable premise — do NOT treat that as a gap or as grounds "
+            "for REFINE by itself.\n"
+        )
+    else:  # historic
+        _refuted = [c.get("id") for c in proposed if c.get("verdict") == "refuted"]
+        _mixed = [c.get("id") for c in proposed if c.get("verdict") == "mixed"]
+        _inconclusive = [c.get("id") for c in proposed if c.get("verdict") == "inconclusive"]
+        _supported = [c.get("id") for c in proposed if c.get("verdict") == "supported"]
+        _criteria_hint = (
+            "\n\n## EVIDENCE VERDICT SUMMARY (from Stage 14 — this is a "
+            "documentary-evidence history paper; there are no seeds, "
+            "metrics, or numeric baselines to check)\n"
+            f"Proposed claims: {len(proposed)}. "
+            f"supported: {_supported or 'none'}, mixed: {_mixed or 'none'}, "
+            f"inconclusive: {_inconclusive or 'none'}, refuted: {_refuted or 'none'}.\n"
+            "A refuted claim is the only case that structurally warrants "
+            "PIVOT. An inconclusive or mixed claim warrants REFINE only if "
+            "more/better documentary evidence is plausibly available — "
+            "otherwise PROCEED with it stated as a limitation.\n"
+        )
 
     if llm is not None:
         _pm = prompts or PromptManager()
@@ -1593,12 +1708,18 @@ Generated: {_utcnow_iso()}
 
     # Quality warnings appropriate to this evidence method — not the numeric
     # path's baseline/seed/metric text scan, which would spuriously flag
-    # every historic decision regardless of actual quality.
+    # every derived/historic decision regardless of actual quality.
     _quality_warnings: list[str] = []
-    if _refuted and decision != "pivot":
-        _quality_warnings.append(
-            f"Decision is {decision.upper()} despite refuted claim(s): {_refuted}"
-        )
+    if mode == "derived":
+        if _gap and decision not in ("refine", "pivot"):
+            _quality_warnings.append(
+                f"Decision is {decision.upper()} despite unresolved gap_identified claim(s): {_gap}"
+            )
+    else:
+        if _refuted and decision != "pivot":
+            _quality_warnings.append(
+                f"Decision is {decision.upper()} despite refuted claim(s): {_refuted}"
+            )
     if _quality_warnings:
         logger.warning("Stage 15 (%s) quality warnings: %s", mode, _quality_warnings)
 

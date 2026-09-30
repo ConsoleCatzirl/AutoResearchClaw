@@ -95,8 +95,14 @@ class TestProfileLoading:
         assert profile.experiment_paradigm == "progressive_spec"
         assert "hausman_test" in profile.statistical_tests
 
-    def test_history_profile_exists(self):
-        assert get_profile("history") is not None
+    def test_theory_and_history_profiles_exist(self):
+        for domain_id in ["theory", "history"]:
+            assert get_profile(domain_id) is not None, f"Missing profile: {domain_id}"
+
+    def test_theory_profile_uses_derived_evidence_method(self):
+        profile = get_profile("theory")
+        assert profile is not None and profile.default_evidence_method == "derived"
+
 
     def test_history_profile_uses_historic_evidence_method(self):
         profile = get_profile("history")
@@ -208,6 +214,24 @@ class TestKeywordDetection:
 # ---------------------------------------------------------------------------
 # detect_domain tests
 # ---------------------------------------------------------------------------
+
+
+class TestPhilosophyTopicSignal:
+    """Philosophy topics are deliberately NOT auto-detected (they would
+    hijack legitimate computational topics that share vocabulary); instead
+    ``philosophy_topic_signal`` powers a warning asking for an explicit
+    ``project.profile: theory``."""
+
+    def test_philosophy_topic_flagged(self):
+        from researchclaw.domains.detector import philosophy_topic_signal
+        assert philosophy_topic_signal("A dialectical reduction of the a priori")
+
+    def test_computational_topic_not_flagged(self):
+        from researchclaw.domains.detector import philosophy_topic_signal
+        assert not philosophy_topic_signal("Improving transformer training efficiency")
+
+    def test_philosophy_not_autodetected_as_theory(self):
+        assert _keyword_detect("a dialectical reduction of the a priori") != "theory"
 
 
 class TestDetectDomain:

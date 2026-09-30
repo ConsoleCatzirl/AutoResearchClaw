@@ -1,0 +1,69 @@
+domain_id: theory
+display_name: Theory
+parent_domain: ""
+
+# Theory papers are prose+math heavy: a falsifiable proposition is
+# established by mathematical derivation and dialectical argument from a
+# starting framework, not by code + a runnable experiment, and not by
+# archival/textual citation evidence (that's "history" — see history.yaml).
+default_evidence_method: derived
+
+experiment_paradigm: comparison
+condition_terminology:
+  baseline: starting/received framework
+  proposed: thesis
+  variant: ablation (weakened or dropped premise)
+  input: formal premises and prior derivations
+  metric: derivation validity
+
+typical_file_structure: {}
+entry_point: main.py
+
+core_libraries: []
+docker_image: researchclaw/sandbox-generic:latest
+gpu_required: false
+pip_packages: []
+
+metric_types:
+  - structured
+
+evaluation_protocol: >
+  Assess whether the derivation actually establishes the thesis from the
+  starting framework: does each step follow from a declared premise or an
+  earlier step, and does the thesis survive the ablation (a weakened or
+  dropped premise)?
+statistical_tests: []
+
+output_formats:
+  - latex_essay
+
+figure_types: []
+
+github_search_terms:
+  - formal derivation dialectical argument
+
+paper_keywords:
+  - theory
+  - derivation
+  - dialectic
+  - formal framework
+
+compute_budget_guidance: >
+  No compute budget applies — this is a derivation- and dialectical-
+  argument-based project, not a computational experiment.
+
+dataset_guidance: >
+  Evidence is the derivation itself, grounded in the starting framework's
+  premises and prior results, not a dataset. Every derivation step must
+  cite the premise or earlier step it follows from.
+
+code_generation_hints: >
+  Code generation is not required for a purely derivation-based project.
+  If a sub-analysis is genuinely computational (e.g. numerical verification
+  of a closed-form result), generate code only for that narrow sub-analysis
+  and keep the rest of the argument derivation-based.
+
+result_analysis_hints: >
+  Analysis means walking through the derivation for each claim, stating
+  whether it is fully established, depends on an assumption the ablation
+  weakens, or has an identified gap — not statistical hypothesis testing.

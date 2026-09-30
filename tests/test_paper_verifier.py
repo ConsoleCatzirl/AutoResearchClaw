@@ -331,7 +331,7 @@ class TestQuoteChecking:
 
 
 # ---------------------------------------------------------------------------
-# Bare-number severity — non-computational (historic) domains
+# Bare-number severity — non-computational (historic/derived) domains
 # ---------------------------------------------------------------------------
 # There is no experiment output to match a bare, unquoted number (a date, a
 # count) against in these domains, and no plausibility heuristic can tell a
@@ -343,7 +343,7 @@ class TestQuoteChecking:
 class TestNonComputationalNumberSeverity:
     def _registry_with_claim(self) -> VerifiedRegistry:
         summary = {
-            "evidence_method": "historic",
+            "evidence_method": "derived",
             "claims": [{"id": "C1", "text": "Some claim.", "verdict": "supported"}],
             "evidence_items": [],
             "metrics_summary": {},

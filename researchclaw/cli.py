@@ -225,6 +225,20 @@ def cmd_run(args: argparse.Namespace) -> int:
         new_research = dataclasses.replace(config.research, topic=topic)
         config = dataclasses.replace(config, research=new_research)
 
+    if not config.project.profile:
+        from researchclaw.domains.detector import philosophy_topic_signal
+
+        hits = philosophy_topic_signal(config.research.topic)
+        if hits:
+            print(
+                f"Warning: topic looks philosophy-flavored ({', '.join(hits[:3])}) "
+                "but no project.profile is set. Philosophy/theory topics are not "
+                "auto-detected and will silently fall back to a computational "
+                'profile — set project.profile: "theory" explicitly if this is '
+                "a philosophy paper.",
+                file=sys.stderr,
+            )
+
     # --- LLM Preflight ---
     if not skip_preflight:
         from researchclaw.llm import create_llm_client

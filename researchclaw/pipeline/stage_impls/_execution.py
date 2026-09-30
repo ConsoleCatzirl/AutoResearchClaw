@@ -19,6 +19,7 @@ from researchclaw.experiment.validator import (
 )
 from researchclaw.llm.client import LLMClient
 from researchclaw.pipeline._domain import _detect_domain
+from researchclaw.pipeline.claim_schema import ClaimSet, vacuous_premise_ids
 from researchclaw.pipeline._helpers import (
     StageResult,
     _chat_with_prompt,
@@ -40,6 +41,14 @@ from researchclaw.prompts import PromptManager
 
 logger = logging.getLogger(__name__)
 
+# Hard ceiling on stage 13's derivation-repair loop (see
+# _repair_vacuous_derivation), regardless of config.experiment
+# .derivation_refine.max_cycles — mirrors experiment_repair.py's
+# MAX_REPAIR_CYCLES pattern for the same reason: a config typo shouldn't
+# be able to turn one stage into an unbounded LLM-call loop.
+MAX_DERIVATION_REFINE_CYCLES = 5
+
+
 def _execute_resource_planning(
     stage_dir: Path,
     run_dir: Path,
@@ -53,7 +62,7 @@ def _execute_resource_planning(
 
     from researchclaw.pipeline._domain import resolve_evidence_method
     _evidence_method_11 = resolve_evidence_method(config, run_dir)
-    if _evidence_method_11 == "historic":
+    if _evidence_method_11 in ("derived", "historic"):
         schedule = {
             "tasks": [],
             "total_gpu_budget": 0,
@@ -184,7 +193,7 @@ def _execute_experiment_run(
     # ── Non-computational bypass ─────────────────────────────────────────
     from researchclaw.pipeline._domain import resolve_evidence_method
     _evidence_method_12 = resolve_evidence_method(config, run_dir)
-    if _evidence_method_12 == "historic":
+    if _evidence_method_12 in ("derived", "historic"):
         return _execute_nonexperimental_evidence_collection(
             stage_dir, run_dir, config, _evidence_method_12, llm=llm,
         )
@@ -674,7 +683,12 @@ def _execute_nonexperimental_evidence_collection(
     claim in exp_plan.yaml, instead of running code.
 
     ``mode="historic"`` gathers quotes/citations from cached sources (stage
-    6 cards), keeping only quotes that appear verbatim in the cited source.
+    6 cards); ``mode="derived"`` produces a mathematical/dialectical
+    derivation instead — there is no external source to quote, so
+    verification instead checks that each derivation step's dependencies
+    resolve to a declared premise or an earlier step (no dangling/forward
+    references), which is the structural analogue of "the quote actually
+    appears in the source" for a proof.
 
     Writes ``runs/evidence_summary.json`` — the raw evidence bundle stage 14
     (RESULT_ANALYSIS) reads to produce claim verdicts and analysis.md.
@@ -683,6 +697,83 @@ def _execute_nonexperimental_evidence_collection(
     runs_dir = stage_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
 
+    if mode == "derived":
+        derivation_items = _collect_derivation_items(claims, llm=llm)
+
+        # Content-schema check on the OUTPUT side (see claim_schema.py):
+        # a plan can pass stage 9's input-side check and still produce a
+        # hollow derivation, e.g. an ablation that's declared, targets a
+        # real proposed claim, and is reported as "survives removal" only
+        # because no derivation step ever depended on it in the first
+        # place. check_coverage() can't see this — it only looks at
+        # exp_plan.yaml's claims, not at what stage 12 actually derived.
+        claim_set = ClaimSet.from_raw_list(claims)
+        decision = claim_set.assess_derivation(derivation_items)
+        for issue in decision.issues:
+            logger.warning("Stage 12 (derived) content check: %s", issue)
+
+        (runs_dir / "evidence_summary.json").write_text(
+            json.dumps({
+                "evidence_method": "derived",
+                "claims": claims,
+                "derivation_items": derivation_items,
+                "content_warnings": [str(i) for i in decision.issues],
+                "generated": _utcnow_iso(),
+            }, indent=2),
+            encoding="utf-8",
+        )
+        logger.info(
+            "Stage 12 (derived): produced %d verified derivation step(s) across %d claims",
+            len(derivation_items), len(claims),
+        )
+
+        if decision.action == "fail":
+            logger.warning(
+                "Stage 12 (derived): severe content loss (%s) — attempting "
+                "repair before failing the stage", decision.reason,
+            )
+            _refine_cfg = config.experiment.derivation_refine
+            if _refine_cfg.enabled and llm is not None:
+                _max_cycles = min(_refine_cfg.max_cycles, MAX_DERIVATION_REFINE_CYCLES)
+                derivation_items, _iterations = _repair_vacuous_derivation(
+                    claims, derivation_items, llm=llm, max_cycles=_max_cycles,
+                )
+                decision = claim_set.assess_derivation(derivation_items)
+                (runs_dir / "evidence_summary.json").write_text(
+                    json.dumps({
+                        "evidence_method": "derived",
+                        "claims": claims,
+                        "derivation_items": derivation_items,
+                        "content_warnings": [str(i) for i in decision.issues],
+                        "generated": _utcnow_iso(),
+                    }, indent=2),
+                    encoding="utf-8",
+                )
+                logger.info(
+                    "Stage 12 (derived): repair ran %d cycle(s), decision now %s",
+                    len(_iterations), decision.action,
+                )
+            if decision.action == "fail":
+                logger.error(
+                    "Stage 12 (derived): severe content loss persists after "
+                    "repair — %s", decision.reason,
+                )
+                return StageResult(
+                    stage=Stage.EXPERIMENT_RUN,
+                    status=StageStatus.FAILED,
+                    artifacts=("runs/",),
+                    error=decision.reason,
+                    evidence_refs=("stage-12/runs/evidence_summary.json",),
+                )
+
+        return StageResult(
+            stage=Stage.EXPERIMENT_RUN,
+            status=StageStatus.DONE,
+            artifacts=("runs/",),
+            evidence_refs=("stage-12/runs/evidence_summary.json",),
+        )
+
+    # mode == "historic"
     sources = _load_evidence_sources(run_dir)
     evidence_items: list[dict[str, Any]] = []
     content_warnings: list[str] = []
@@ -756,8 +847,8 @@ def _execute_nonexperimental_evidence_collection(
                 f"Claim {_claim_id}: {claim.get('text', '')}\n\n"
                 f"Sources:\n{_sources_block}"
             )
-            # Two independent layers of retry, mirroring the
-            # experiment-repair pattern:
+            # Two independent layers of retry, mirroring the derived-mode
+            # pattern (_collect_derivation_items + _repair_vacuous_derivation):
             # _chat_with_prompt's own retries=2 covers a raised exception
             # (subprocess/session failure); the loop below covers a call
             # that *succeeds* but returns something that doesn't parse
@@ -884,6 +975,180 @@ def _execute_nonexperimental_evidence_collection(
     )
 
 
+def _collect_derivation_items(
+    claims: list[dict[str, Any]],
+    *,
+    llm: LLMClient | None,
+    guidance: str = "",
+) -> list[dict[str, Any]]:
+    """Produce a verified derivation (mathematical/dialectical step chain)
+    for each claim. Each step must declare its dependencies as either a
+    claim premise (``"premise:<claim_id>"``) or an earlier step's id — a
+    step referencing an undeclared premise or a step not yet emitted is
+    dropped as unverifiable, the structural analogue of a fabricated quote.
+
+    A `baseline`/`ablation` claim's ``targets`` (set by stage 9 when the
+    Hypotheses input stated several independent hypotheses, each with its
+    own baseline/ablations — see ``_TARGETS_FIELD_INSTRUCTIONS`` in
+    ``_experiment_design.py``) is a list of the `proposed` claim id(s) it
+    is the baseline/ablation FOR, surfaced to the model so it derives each
+    `proposed` claim only from the premises that actually target it,
+    never mixing premises across unrelated hypotheses.
+
+    ``guidance``, when supplied, is appended to the prompt as-is — used by
+    stage 13's ``_repair_vacuous_derivation`` to ask for a revised full
+    derivation that actually uses specific premises a prior attempt left
+    vacuous, rather than regenerating from a blank slate each cycle.
+    """
+    if llm is None or not claims:
+        return []
+
+    _claims_block = "\n".join(
+        f"- {c.get('id', '?')} ({c.get('type')}"
+        + (f", targets={c['targets']}" if c.get("type") != "proposed" and c.get("targets") else "")
+        + f"): {c.get('text', '')}"
+        for c in claims
+    )
+    _prompt = (
+        "For each `proposed` claim below, derive it step by step using "
+        "only the `baseline`/`ablation` claims whose `targets` include "
+        "that `proposed` claim's `id` — do not mix in premises that "
+        "target a different `proposed` claim when multiple independent "
+        "hypotheses are present. Check whether the derivation survives "
+        "each of its own targeting `ablation` claims' weakened premises.\n\n"
+        "Output ONLY valid JSON: {\"derivation_items\": [{\"id\": str, "
+        "\"claim_ids\": [str, ...] (the id of the `proposed` claim this "
+        "step's chain is FOR — include it on EVERY step of that chain, "
+        "not only the first step, and never put a baseline/ablation "
+        "claim's own id here instead — that belongs in depends_on, not "
+        "claim_ids), \"statement\": str (the proposition "
+        "this step establishes), \"justification\": str (why it follows), "
+        "\"depends_on\": [str, ...] (each entry is either "
+        "\"premise:<claim_id>\" naming a baseline/ablation claim that "
+        "targets THIS proposed claim, or the `id` of an earlier "
+        "derivation_item in THIS list — list dependencies in the order "
+        "they're needed, earliest steps first)}]}\n\n"
+        f"Claims:\n{_claims_block}"
+        + (f"\n\n{guidance}" if guidance else "")
+    )
+    resp = _chat_with_prompt(
+        llm, "You output ONLY valid JSON. Nothing else.", _prompt,
+        json_mode=True, max_tokens=8192,
+    )
+    parsed = _safe_json_loads(resp.content, {})
+    raw_items = parsed.get("derivation_items") if isinstance(parsed, dict) else None
+    if not isinstance(raw_items, list):
+        return []
+
+    _claim_ids = {str(c.get("id", "")) for c in claims}
+    verified: list[dict[str, Any]] = []
+    _seen_ids: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        item_id = str(item.get("id", "")).strip()
+        depends_on = item.get("depends_on") or []
+        if not item_id or not isinstance(depends_on, list):
+            continue
+        _ok = True
+        for dep in depends_on:
+            dep = str(dep)
+            if dep.startswith("premise:"):
+                if dep[len("premise:"):] not in _claim_ids:
+                    _ok = False
+                    break
+            elif dep not in _seen_ids:
+                # Forward/dangling reference — the structural analogue of a
+                # fabricated quote not found in its cited source.
+                _ok = False
+                break
+        if not _ok:
+            logger.warning(
+                "Stage 12 (derived): dropping derivation step %s — "
+                "unresolved or forward-referenced dependency", item_id,
+            )
+            continue
+        verified.append(item)
+        _seen_ids.add(item_id)
+    return verified
+
+
+def _repair_vacuous_derivation(
+    claims: list[dict[str, Any]],
+    derivation_items: list[dict[str, Any]],
+    *,
+    llm: LLMClient | None,
+    max_cycles: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The derived-mode analogue of ``experiment_repair.py``'s diagnose-
+    fix-rerun loop, for papers with no code to run: re-derive up to
+    *max_cycles* times, each attempt targeting only the `baseline`/
+    `ablation` claims ``claim_schema.vacuous_premise_ids`` still finds
+    vacuous (declared but never actually depended on by any derivation
+    step — see that function and ``assess_derivation``).
+
+    Called from two places: stage 12 itself, before hard-failing on
+    ``assess_derivation``'s severe ("fail") threshold (a plan that's
+    vacuous badly enough to distrust outright shouldn't need a second,
+    manual pipeline invocation just to get the same repair stage 13
+    would otherwise apply for a milder, warn-level case); and stage 13
+    (``_execute_iterative_refine``), for whatever's still vacuous below
+    that threshold.
+
+    Each cycle's prompt names the specific ids still vacuous, so the
+    guidance changes cycle to cycle even when reusing the same LLM
+    session — a fixed, unchanging prompt re-sent to an already-resumed
+    session risks the model just returning its own prior answer verbatim
+    (an identical prompt against the same resumed session has been seen to
+    produce a byte-for-byte identical response).
+
+    Returns ``(final_derivation_items, iteration_log)``. Adopts each
+    cycle's output unconditionally rather than only on improvement —
+    a revised full derivation is never less informative than the one
+    that produced it, since ``assess_derivation`` re-flags whatever's
+    still vacuous either way, and discarding a same-or-worse attempt
+    would just re-ask the identical question next cycle.
+    """
+    if llm is None or not claims:
+        return derivation_items, []
+
+    claim_set = ClaimSet.from_raw_list(claims)
+    vacuous = vacuous_premise_ids(claim_set, derivation_items)
+    iterations: list[dict[str, Any]] = []
+    cycle = 0
+    while vacuous and cycle < max_cycles:
+        cycle += 1
+        guidance = (
+            "REVISION REQUIRED: a prior attempt at this derivation "
+            "declared the following baseline/ablation premises but no "
+            f"step ever actually depended on them: {sorted(vacuous)}. "
+            "Output a REVISED, COMPLETE derivation (not a diff): for each "
+            "proposed claim one of these premises targets, add or rewrite "
+            "a step that is genuinely part of the chain reaching that "
+            "claim's final conclusion (not an isolated side-note nothing "
+            "else depends on) whose \"depends_on\" includes "
+            "\"premise:<that id>\"."
+        )
+        new_items = _collect_derivation_items(claims, llm=llm, guidance=guidance)
+        if not new_items:
+            iterations.append({
+                "cycle": cycle,
+                "vacuous_before": sorted(vacuous),
+                "vacuous_after": sorted(vacuous),
+                "note": "repair call produced no usable derivation items",
+            })
+            break
+        new_vacuous = vacuous_premise_ids(claim_set, new_items)
+        iterations.append({
+            "cycle": cycle,
+            "vacuous_before": sorted(vacuous),
+            "vacuous_after": sorted(new_vacuous),
+        })
+        derivation_items = new_items
+        vacuous = new_vacuous
+    return derivation_items, iterations
+
+
 def _execute_iterative_refine(
     stage_dir: Path,
     run_dir: Path,
@@ -907,13 +1172,14 @@ def _execute_iterative_refine(
         except (TypeError, ValueError):
             return None
 
-    # Non-computational domains (history): there is no code to refine. If a
-    # claim's evidence was inconclusive, a fuller loop would pull additional
-    # sources — for now, converge immediately on whatever
-    # evidence_summary.json Stage 12 produced.
+    # Non-computational domains (theory, history): there is no code to
+    # refine. If a claim's evidence/derivation was inconclusive, a fuller
+    # loop would pull additional sources or attempt another derivation
+    # path — for now, converge immediately on whatever evidence_summary.json
+    # Stage 12 produced.
     from researchclaw.pipeline._domain import resolve_evidence_method
     _evidence_method_13 = resolve_evidence_method(config, run_dir)
-    if _evidence_method_13 == "historic":
+    if _evidence_method_13 in ("derived", "historic"):
         import shutil as _shutil_te
 
         final_dir = stage_dir / "experiment_final"
@@ -930,6 +1196,65 @@ def _execute_iterative_refine(
             f"No code to refine — evidence_method: {_evidence_method_13}. "
             "Converged on the evidence gathered in Stage 12."
         )
+
+        # Derived mode only: historic mode's evidence_items carry no
+        # premise-dependency graph for vacuous_premise_ids to apply to.
+        # Stage 12's assess_derivation() may have flagged baseline/
+        # ablation claims that were declared but never actually used by
+        # any derivation step; there's no code to re-run, so the
+        # analogous repair is re-deriving, targeting only what's still
+        # vacuous — see _repair_vacuous_derivation.
+        _evidence_path = final_dir / "evidence_summary.json"
+        _refine_cfg = config.experiment.derivation_refine
+        if (
+            _evidence_method_13 == "derived"
+            and _refine_cfg.enabled
+            and llm is not None
+            and _evidence_path.is_file()
+        ):
+            try:
+                _evidence_data = json.loads(_evidence_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                _evidence_data = {}
+            _claims = (
+                _evidence_data.get("claims")
+                if isinstance(_evidence_data.get("claims"), list) else []
+            )
+            _derivation_items = (
+                _evidence_data.get("derivation_items")
+                if isinstance(_evidence_data.get("derivation_items"), list) else []
+            )
+            _claim_set = ClaimSet.from_raw_list(_claims)
+            _initial_vacuous = vacuous_premise_ids(_claim_set, _derivation_items)
+            if _initial_vacuous:
+                _max_cycles = min(_refine_cfg.max_cycles, MAX_DERIVATION_REFINE_CYCLES)
+                logger.info(
+                    "Stage 13 (derived): %d vacuous premise(s) found — "
+                    "starting repair loop (max %d cycle(s)): %s",
+                    len(_initial_vacuous), _max_cycles, sorted(_initial_vacuous),
+                )
+                _derivation_items, iterations = _repair_vacuous_derivation(
+                    _claims, _derivation_items, llm=llm, max_cycles=_max_cycles,
+                )
+                _remaining_vacuous = vacuous_premise_ids(_claim_set, _derivation_items)
+                _final_decision = _claim_set.assess_derivation(_derivation_items)
+                _evidence_data["derivation_items"] = _derivation_items
+                _evidence_data["content_warnings"] = [str(i) for i in _final_decision.issues]
+                _evidence_path.write_text(
+                    json.dumps(_evidence_data, indent=2), encoding="utf-8",
+                )
+                skipped = False
+                skip_reason = (
+                    f"Ran {len(iterations)} derivation-repair cycle(s) targeting "
+                    f"initially-vacuous premises {sorted(_initial_vacuous)}; "
+                    + (
+                        "all are now genuinely used by the derivation."
+                        if not _remaining_vacuous
+                        else f"still vacuous after {_max_cycles} cycle(s): "
+                        f"{sorted(_remaining_vacuous)}."
+                    )
+                )
+                logger.info("Stage 13 (derived): %s", skip_reason)
 
         (stage_dir / "refinement_log.json").write_text(
             json.dumps({

@@ -69,8 +69,8 @@ class ConditionResult:
 
 @dataclass
 class ClaimResult:
-    """A falsifiable claim tested against textual/documentary evidence
-    (history)."""
+    """A falsifiable claim tested via derivation (theory) or textual/
+    documentary evidence (history)."""
 
     id: str
     text: str = ""
@@ -90,15 +90,17 @@ class VerifiedRegistry:
     metric_direction: str = "maximize"  # "maximize" or "minimize"
     training_config: dict[str, Any] = field(default_factory=dict)
 
-    # Non-computational domains (history): quotes grounded in real cached
-    # source text, and claim verdicts, built by from_evidence().
+    # Non-computational domains (theory, history): quotes grounded in real
+    # cached source text (historic only), and claim verdicts (both derived
+    # and historic), built by from_evidence().
     verified_quotes: dict[str, str] = field(default_factory=dict)
     claims: dict[str, ClaimResult] = field(default_factory=dict)
 
     @property
     def has_content(self) -> bool:
         """Whether this registry has anything to verify against — numeric
-        experiment values, textual evidence quotes, or claim verdicts. Call
+        experiment values, textual evidence quotes (historic), or claim
+        verdicts (derived, which has no external quotes to check). Call
         sites that used to gate on ``bool(registry.values)`` should use
         this instead so non-computational papers aren't silently skipped."""
         return bool(self.values or self.verified_quotes or self.claims)
@@ -127,15 +129,19 @@ class VerifiedRegistry:
     @classmethod
     def from_evidence(cls, experiment_summary: dict) -> VerifiedRegistry:
         """Build a registry from a non-computational ``experiment_summary.json``
-        (``evidence_method: "historic"`` — see stage_impls/_analysis.py).
+        (``evidence_method: "derived"`` or ``"historic"`` — see
+        stage_impls/_analysis.py).
 
-        Each ``evidence_items[].quote`` was already checked against the cited
-        source's cached full text before being written (see
-        ``_execute_nonexperimental_evidence_collection`` in
+        For ``historic``, each ``evidence_items[].quote`` was already
+        checked against the cited source's cached full text before being
+        written (see ``_execute_nonexperimental_evidence_collection`` in
         ``stage_impls/_execution.py``, which drops any quote not found
         verbatim in the source) — so registering it here (and registering
         any numbers found inside the quote's own text) is trusting
-        provenance already verified upstream, not re-trusting the LLM.
+        provenance already verified upstream, not re-trusting the LLM. For
+        ``derived``, there are no external quotes (``evidence_items`` is
+        absent; ``derivation_items`` isn't quote-checkable), so only claim
+        verdicts are registered.
         """
         reg = cls()
         claims = experiment_summary.get("claims") or []
@@ -266,9 +272,9 @@ class VerifiedRegistry:
         """
         reg = cls(metric_direction=metric_direction)
 
-        # Non-computational domains (history): merge in the
+        # Non-computational domains (theory, history): merge in the
         # quotes/claims path alongside the (empty) numeric path below.
-        if experiment_summary.get("evidence_method") == "historic":
+        if experiment_summary.get("evidence_method") in ("derived", "historic"):
             _merge_into(reg, cls.from_evidence(experiment_summary))
 
         # --- 1. Extract condition-level and per-seed metrics ---

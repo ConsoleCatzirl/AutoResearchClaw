@@ -147,11 +147,14 @@ class DomainProfile:
 
     # Evidence method — how a claim in this domain gets tested:
     #   "computational" (default) — code + a runnable experiment.
+    #   "derived"  — mathematical derivation / dialectical argument (theory
+    #                papers: prose+math heavy, not experiment-driven, but
+    #                also not citation/archival-evidence driven).
     #   "historic" — textual/documentary evidence (close reading, archival
     #                comparison, primary-source citation).
     # Read by stage 9-14 branching to decide whether CODE_GENERATION/
     # RESOURCE_PLANNING/EXPERIMENT_RUN run their normal implementation, or
-    # a no-op/evidence-collection variant.
+    # a no-op/derivation/evidence-collection variant.
     default_evidence_method: str = "computational"
 
 
@@ -398,10 +401,13 @@ _KEYWORD_RULES: list[tuple[list[str], str]] = [
      "robotics_control"),
 
     # History — archival/documentary-evidence-driven topics. Deliberately
-    # narrow: bare keyword matching on broader humanities vocabulary
-    # produced false positives against real, unrelated computational
-    # research topics that borrow the same jargon. Set `project.profile`
-    # explicitly for other non-computational domains instead of relying on
+    # narrow: "theory" (dialectical/derivation-driven prose+math) is NOT
+    # auto-detected here. Its vocabulary overlaps heavily with generic
+    # philosophical/theoretical terms ("epistemic", "dialectic", "a priori",
+    # "Hegelian") that are also common jargon in cognitive-science/ML
+    # research — bare keyword matching on those produced false positives
+    # against real, unrelated computational research topics. Set
+    # `project.profile` explicitly for that domain instead of relying on
     # detection.
     (["historiography", "primary source", "historical record",
       "intellectual history", "social history", "diplomatic history",
@@ -413,6 +419,37 @@ _KEYWORD_RULES: list[tuple[list[str], str]] = [
 
 
 _SHORT_KW_LEN = 5
+
+
+# ---------------------------------------------------------------------------
+# Philosophy/theory guardrail (advisory only)
+# ---------------------------------------------------------------------------
+# Deliberately NOT wired into `_KEYWORD_RULES` / `detect_domain` — see the
+# "History" comment above: this vocabulary collides with real ML/cognitive-
+# science jargon and would misroute unrelated computational topics. It
+# exists only so callers (`researchclaw validate` / `run`) can nudge a user
+# who forgot to set `project.profile: "theory"` explicitly, since a
+# philosophy topic left on auto-detect silently falls through to a
+# computational profile instead (`_llm_detect`'s classifier doesn't offer
+# "theory" as an option either).
+_PHILOSOPHY_SIGNAL_KEYWORDS: tuple[str, ...] = (
+    "philosophy", "philosophical", "epistemology", "epistemic",
+    "metaphysics", "metaphysical", "ontology", "ontological",
+    "dialectic", "dialectical", "phenomenology", "phenomenological",
+    "hermeneutics", "a priori", "a posteriori", "hegelian", "kantian",
+    "moral philosophy", "philosophy of mind", "philosophy of science",
+    "analytic philosophy", "continental philosophy",
+)
+
+
+def philosophy_topic_signal(text: str) -> list[str]:
+    """Return philosophy-flavored keywords found in *text*, or ``[]``.
+
+    Advisory only — never call this to auto-route a profile. See the
+    module comment above for why.
+    """
+    lower = text.lower()
+    return [kw for kw in _PHILOSOPHY_SIGNAL_KEYWORDS if kw in lower]
 
 
 def _keyword_detect(text: str) -> str | None:

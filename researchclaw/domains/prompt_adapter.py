@@ -341,6 +341,11 @@ def _build_adapter_registry() -> dict[str, type[PromptAdapter]]:
     except ImportError:
         pass
     try:
+        from researchclaw.domains.adapters.theory import TheoryPromptAdapter
+        registry["theory"] = TheoryPromptAdapter
+    except ImportError:
+        pass
+    try:
         from researchclaw.domains.adapters.history import HistoryPromptAdapter
         registry["history"] = HistoryPromptAdapter
     except ImportError:

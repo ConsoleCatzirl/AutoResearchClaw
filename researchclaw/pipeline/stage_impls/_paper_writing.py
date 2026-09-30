@@ -330,7 +330,7 @@ def _collect_raw_experiment_metrics(run_dir: Path) -> tuple[str, bool]:
     ), has_parsed_metrics
 
 
-# Self-contained writing-quality guidance for the history paper-draft
+# Self-contained writing-quality guidance for the theory/history paper-draft
 # calls. NOT built from the shared narrative_writing_rules/anti_hedging_rules/
 # anti_repetition_rules blocks — those are written around a Method/Results
 # empirical-paper shape (e.g. "BAD vs GOOD Method Description", "0.7667",
@@ -365,6 +365,7 @@ def _write_paper_sections(
     venue_guidance: str = "",
     is_hep: bool = False,
     is_history: bool = False,
+    is_theory: bool = False,
 ) -> str:
     """Write a conference-grade paper in 3 sequential LLM calls.
 
@@ -384,6 +385,12 @@ def _write_paper_sections(
       Call 1: Title + Abstract + Introduction + Historiographical Background
       Call 2: Argument (the central textual/documentary case for the thesis)
       Call 3: Objections and Replies + Limitations and Scope + Conclusion
+
+    Theory path (when ``is_theory=True``, evidence_method=derived):
+    derivation-and-dialectical-argument structure, no benchmark tables.
+      Call 1: Title + Abstract + Introduction + Prior Framework
+      Call 2: Derivation (the central step-by-step case for the thesis)
+      Call 3: Discussion of Implications and Limitations + Conclusion
     """
     # Render writing_structure block for injection
     try:
@@ -455,6 +462,31 @@ def _write_paper_sections(
             "4. **Historiographical Background** (600-900 words): the received "
             "position and the interpretive traditions this paper engages, cited "
             "accurately and organized by school of thought, not chronologically.\n\n"
+            f"Outline:\n{outline}\n\n"
+            "Output markdown with ## headers. Do NOT include a References section.\n"
+            "Start DIRECTLY with '## Title'. Do NOT include 'Broader Impact' or "
+            "'Reproducibility Checklist' sections — those do not apply here."
+        )
+    elif is_theory:
+        call1_user = (
+            f"{preamble}\n\n"
+            f"{topic_constraint}"
+            f"{citation_instruction}\n\n"
+            f"{_NONEXPERIMENTAL_WRITING_RULES}\n"
+            f"Write the following sections of a {venue_label}-quality article in "
+            "markdown.\n\n"
+            "1. **Title** (a claim or question, optionally with a colon subtitle; "
+            "<= 16 words; must signal the target proposition, not just the "
+            "general topic).\n"
+            "2. **Abstract** (150-220 words, single paragraph): the target "
+            "proposition, the starting/received framework, your thesis, the "
+            "premises it depends on, and what it implies for the field.\n"
+            "3. **Introduction** (700-900 words): motivate the proposition, "
+            "state the thesis precisely, and preview the derivation's "
+            "structure.\n"
+            "4. **Prior Framework** (600-900 words): the starting/received "
+            "framework this paper revises or extends, cited accurately and "
+            "organized by formalism, not chronologically.\n\n"
             f"Outline:\n{outline}\n\n"
             "Output markdown with ## headers. Do NOT include a References section.\n"
             "Start DIRECTLY with '## Title'. Do NOT include 'Broader Impact' or "
@@ -537,7 +569,7 @@ def _write_paper_sections(
     logger.info("Stage 17: Part 1 (Title+Abstract+Intro+Related Work) — %d chars", len(part1))
 
     # --- Call 2: Method + Experiments (ML) OR Model + Phenomenology (HEP)
-    # OR Argument (history) ---
+    # OR Argument (history) OR Derivation (theory) ---
     if is_history:
         call2_user = (
             f"{preamble}\n\n"
@@ -559,6 +591,28 @@ def _write_paper_sections(
             "the next step. Where the argument revises the received position, "
             "state that position accurately before arguing against it. Write as "
             "FLOWING PROSE — do NOT use bullet lists for the argument itself.\n\n"
+            f"Outline:\n{outline}\n\n"
+            "Output markdown with ## headers. Continue from where Part 1 ended."
+        )
+    elif is_theory:
+        call2_user = (
+            f"{preamble}\n\n"
+            f"{topic_constraint}"
+            f"{exp_metrics_instruction}\n\n"
+            f"{_NONEXPERIMENTAL_WRITING_RULES}\n"
+            "CITATION REQUIREMENT: Every substantive derivation step that "
+            "relies on a prior result must cite it with a precise reference. "
+            "Use [cite_key] syntax.\n"
+            f"{citation_instruction}\n\n"
+            "You are continuing an article. The sections written so far are:\n\n"
+            f"---\n{part1}\n---\n\n"
+            "Now write the next section:\n\n"
+            "5. **Derivation** (1800-2800 words): lay out the central step-"
+            "by-step case for the thesis — state each premise, show how it "
+            "is used, and how it connects to the next step. Where the "
+            "thesis revises the received framework, state that framework "
+            "accurately before extending or revising it. Write as FLOWING "
+            "PROSE — do NOT use bullet lists for the derivation itself.\n\n"
             f"Outline:\n{outline}\n\n"
             "Output markdown with ## headers. Continue from where Part 1 ended."
         )
@@ -658,6 +712,39 @@ def _write_paper_sections(
             "CRITICAL FORMATTING RULES:\n"
             "- Write as FLOWING PROSE paragraphs, NOT bullet-point lists.\n"
             "- Every quoted passage MUST include a precise locator.\n"
+            "- Do NOT add 'Broader Impact', 'Reproducibility Checklist', or "
+            "benchmark-style results tables — none of these apply here.\n\n"
+            "Output markdown with ## headers. Do NOT include a References section."
+        )
+    elif is_theory:
+        call3_user = (
+            f"{preamble}\n\n"
+            f"{topic_constraint}"
+            f"{exp_metrics_instruction}\n\n"
+            f"{_NONEXPERIMENTAL_WRITING_RULES}\n"
+            "CITATION REQUIREMENT: Discussion of Implications and "
+            "Limitations must cite the specialist(s) who hold or would "
+            "raise the counter-derivation, not an unattributed 'some might "
+            "object'.\n"
+            f"{citation_instruction}\n\n"
+            "You are completing an article. Sections so far:\n\n"
+            f"---\n{part1}\n\n{part2}\n---\n\n"
+            "Now write the final section:\n\n"
+            "6. **Discussion of Implications and Limitations** (700-1100 "
+            "words): state the strongest available counter-derivation or "
+            "gap, attributed to the specialists who would raise it, and "
+            "explain precisely why it does not defeat the thesis — or, if "
+            "the ablation weakens the conclusion, say so honestly. Then "
+            "state the scope the derivation does not claim to cover. "
+            "Consolidate ALL qualifications HERE — nowhere else in the "
+            "paper.\n"
+            "7. **Conclusion** (150-250 words): restate the thesis as "
+            "actually established by the derivation (not as originally "
+            "hoped), and suggest 1-2 concrete directions for further "
+            "inquiry.\n\n"
+            "CRITICAL FORMATTING RULES:\n"
+            "- Write as FLOWING PROSE paragraphs, NOT bullet-point lists.\n"
+            "- Every derivation step MUST name its premise or prior step.\n"
             "- Do NOT add 'Broader Impact', 'Reproducibility Checklist', or "
             "benchmark-style results tables — none of these apply here.\n\n"
             "Output markdown with ## headers. Do NOT include a References section."
@@ -2285,10 +2372,13 @@ def _execute_paper_draft(
         topic_constraint = _pm.block("topic_constraint", topic=config.research.topic)
         _paper_is_hep = _pm.domain == "hep_ph"
         _paper_is_history = _pm.domain == "history"
+        _paper_is_theory = _pm.domain == "theory"
         if _paper_is_hep:
             _paper_venue_label = "JHEP"
         elif _paper_is_history:
             _paper_venue_label = "peer-reviewed history journal"
+        elif _paper_is_theory:
+            _paper_venue_label = "peer-reviewed theory journal"
         else:
             _paper_venue_label = "NeurIPS/ICML"
         _paper_venue_guidance = ""
@@ -2308,6 +2398,7 @@ def _execute_paper_draft(
             venue_guidance=_paper_venue_guidance,
             is_hep=_paper_is_hep,
             is_history=_paper_is_history,
+            is_theory=_paper_is_theory,
         )
 
         # R7: Strip LLM-generated References section — it often fabricates arXiv IDs.

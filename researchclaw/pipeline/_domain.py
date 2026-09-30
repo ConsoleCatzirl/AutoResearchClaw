@@ -140,10 +140,11 @@ def _is_ml_domain(domain_id: str) -> bool:
 # forks (chemistry, economics, …) are added here as their prompt banks land.
 _HEP_PROMPT_BANK_IDS: frozenset[str] = frozenset({"hep_ph"})
 
-# Coarse IDs that get their own prompt bank fork. "history" (evidence_method
-# historic — archival/citation-driven) needs distinct paper-writing prose;
-# every other profile stays on the ml.py bank.
-_NONCOMPUTATIONAL_PROMPT_BANK_IDS: frozenset[str] = frozenset({"history"})
+# Coarse IDs that get their own prompt bank fork. "theory" (evidence_method
+# derived — dialectical/derivation-driven prose+math) and "history"
+# (evidence_method historic — archival/citation-driven) each need distinct
+# paper-writing prose; every other profile stays on the ml.py bank.
+_NONCOMPUTATIONAL_PROMPT_BANK_IDS: frozenset[str] = frozenset({"theory", "history"})
 
 
 def _prompt_bank_domain_from_config(config: object) -> str:
@@ -209,7 +210,7 @@ def _prompt_bank_domain_from_config(config: object) -> str:
 
 
 def resolve_evidence_method(config: object, run_dir=None) -> str:
-    """Return ``"computational"`` or ``"historic"`` for this run.
+    """Return ``"computational"``, ``"derived"``, or ``"historic"`` for this run.
 
     Resolution order:
     1. If *run_dir* is given and ``stage-09*/exp_plan.yaml`` already records

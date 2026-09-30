@@ -926,10 +926,13 @@ def _execute_knowledge_extract(
 
     # Non-computational domains get a card schema built around argument and
     # evidence rather than problem/method/data/metrics — see the matching
-    # knowledge_extract override in prompts/history.py.
+    # knowledge_extract override in prompts/history.py and prompts/theory.py.
     from researchclaw.pipeline._domain import resolve_evidence_method
     _evidence_method_ke = resolve_evidence_method(config, run_dir)
-    if _evidence_method_ke == "historic":
+    if _evidence_method_ke == "derived":
+        _card_fields = ("cite_key", "thesis", "derivation_approach", "key_premises",
+                        "prior_framework", "counterarguments", "citation")
+    elif _evidence_method_ke == "historic":
         _card_fields = ("cite_key", "thesis", "argument_structure", "key_passages",
                         "historiographical_context", "counterarguments", "citation")
     else:
@@ -955,7 +958,19 @@ def _execute_knowledge_extract(
         rows = _parse_jsonl_rows(shortlist)
         for idx, paper in enumerate(rows[:6]):
             title = str(paper.get("title", f"Paper {idx + 1}"))
-            if _evidence_method_ke == "historic":
+            if _evidence_method_ke == "derived":
+                card = {
+                    "card_id": f"card-{idx + 1}",
+                    "title": title,
+                    "thesis": f"How this source bears on {config.research.topic}",
+                    "derivation_approach": "Template derivation summary",
+                    "key_premises": "Template key premise",
+                    "prior_framework": "Template prior framework",
+                    "counterarguments": "Template counterargument",
+                    "citation": str(paper.get("url", "")),
+                    "cite_key": str(paper.get("cite_key", "")),
+                }
+            elif _evidence_method_ke == "historic":
                 card = {
                     "card_id": f"card-{idx + 1}",
                     "title": title,

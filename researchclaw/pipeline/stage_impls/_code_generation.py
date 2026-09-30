@@ -44,6 +44,12 @@ _CONTINUOUS_ENVS = {
 
 
 _NONCOMPUTATIONAL_STAGE10_NOTE: dict[str, str] = {
+    "derived": (
+        "This is a theory project (evidence_method: derived) — the "
+        "research question is tested by mathematical/dialectical "
+        "derivation gathered in EXPERIMENT_RUN, not against a "
+        "computational experiment."
+    ),
     "historic": (
         "This is an argument- and textual-evidence-based project "
         "(evidence_method: historic) — the research question is tested "
@@ -59,7 +65,7 @@ def _execute_nonexperimental_code_generation_noop(
     config: RCConfig,
     mode: str,
 ) -> StageResult:
-    """Stage 10 for non-computational domains (history): no code
+    """Stage 10 for non-computational domains (theory, history): no code
     to generate.
 
     Writes minimal placeholder artifacts satisfying the stage contract
@@ -290,12 +296,12 @@ def _execute_code_generation(
     # ── End ColliderAgent bypass ──────────────────────────────────────────────
 
     # ── Non-computational bypass ──────────────────────────────────────────────
-    # History (historic) projects test claims via textual evidence, not
-    # code. No-op this stage rather than generating code for a project that
-    # has none.
+    # Theory (derived) and history (historic) domains test claims via
+    # derivation or textual evidence, not code. No-op this stage rather than
+    # generating code for a project that has none.
     from researchclaw.pipeline._domain import resolve_evidence_method
     _evidence_method_10 = resolve_evidence_method(config, run_dir)
-    if _evidence_method_10 == "historic":
+    if _evidence_method_10 in ("derived", "historic"):
         return _execute_nonexperimental_code_generation_noop(stage_dir, run_dir, config, _evidence_method_10)
     # ── End non-computational bypass ──────────────────────────────────────────
 

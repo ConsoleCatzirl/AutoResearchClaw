@@ -118,16 +118,17 @@ def _execute_experiment_design(
         logger.debug("Domain detection unavailable", exc_info=True)
 
     # ── Evidence method branch ────────────────────────────────────────────
-    # Non-computational domains test a falsifiable claim against textual/
-    # documentary evidence (history: archival, primary-source citation), not
-    # code + a runnable experiment. The baselines/proposed_methods/ablations schema
+    # Non-computational domains test a falsifiable claim against derivation
+    # (theory: mathematical/dialectical argument) or textual/documentary
+    # evidence (history: archival, primary-source citation), not code + a
+    # runnable experiment. The baselines/proposed_methods/ablations schema
     # below (and the CODE_GENERATION/RESOURCE_PLANNING/EXPERIMENT_RUN stages
     # that consume it) does not apply — build a claims-based plan instead.
     _evidence_method = (
         getattr(_domain_profile, "default_evidence_method", "computational")
         if _domain_profile is not None else "computational"
     )
-    if _evidence_method == "historic":
+    if _evidence_method in ("derived", "historic"):
         return _execute_nonexperimental_design(
             stage_dir, run_dir, config, hypotheses, _evidence_method, llm=llm, prompts=prompts,
         )
@@ -644,6 +645,30 @@ _TARGETS_FIELD_INSTRUCTIONS = (
 )
 
 _NONEXPERIMENTAL_MODE_PROMPTS: dict[str, str] = {
+    "derived": (
+        "You design a research plan for a theory project (prose+math "
+        "heavy, not experiment-driven) — the 'experiment' is deriving a "
+        "falsifiable proposition mathematically/dialectically, not running "
+        "code or gathering citations.\n\n"
+        "The Hypotheses input below may state SEVERAL independent, "
+        "coequal hypotheses rather than one central thesis with "
+        "supporting sub-points. Give each independent hypothesis its own "
+        "`proposed` claim, its own `baseline` claim (the framework/"
+        "position that specific hypothesis revises or extends), and at "
+        "least one `ablation` claim testing whether ITS derivation "
+        "survives a specific dropped/weakened premise — do not flatten "
+        "an independent hypothesis into an `ablation` of a different "
+        "hypothesis just to fit a single-thesis mold. Each `proposed` "
+        "claim's `text` must carry forward that hypothesis's own "
+        "completion criteria or gating deliverables verbatim (not just "
+        "its headline statement): if the hypothesis says it doesn't ship "
+        "until some specific X is named/defended, `text` must name that "
+        "X, not restate the requirement as an unfilled placeholder.\n\n"
+        "Output ONLY valid YAML with one key, `claims`, a list of objects "
+        "with keys `id`, `text`, `type` (one of `proposed`, `baseline`, "
+        "`ablation`), `evidence_ids` (empty list for now), and `targets`. "
+        + _TARGETS_FIELD_INSTRUCTIONS + "\n\n"
+    ),
     "historic": (
         "You design a research plan for an argument- and textual-"
         "evidence-based project (history) — the 'experiment' is testing "
@@ -668,7 +693,11 @@ _NONEXPERIMENTAL_MODE_PROMPTS: dict[str, str] = {
 
 def _default_nonexperimental_claims(hypotheses: str, topic: str, mode: str) -> list[dict[str, Any]]:
     """Deterministic fallback claims when no LLM is available or parsing fails."""
-    ablation_text = "C1 still holds if the most disputed source/passage is excluded."
+    ablation_text = (
+        "C1 still holds if a specific premise/derivation step is dropped or weakened."
+        if mode == "derived"
+        else "C1 still holds if the most disputed source/passage is excluded."
+    )
     return [
         {
             "id": "C1",
@@ -701,7 +730,8 @@ def _execute_nonexperimental_design(
     llm: LLMClient | None = None,
     prompts: PromptManager | None = None,
 ) -> StageResult:
-    """Stage 9 for non-computational domains: ``mode`` is ``"historic"``
+    """Stage 9 for non-computational domains: ``mode`` is ``"derived"``
+    (theory: mathematical/dialectical derivation) or ``"historic"``
     (history: textual/documentary evidence).
 
     Produces an ``exp_plan.yaml`` shaped around falsifiable claims, instead

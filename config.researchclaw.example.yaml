@@ -219,6 +219,17 @@ experiment:
     strict_mode: false
     dpi: 300
 
+  # Stage 13 (ITERATIVE_REFINE) repair loop for theory/philosophy papers
+  # (evidence_method: derived) — the no-code analogue of `repair:` above.
+  # When Stage 12 finds a declared baseline/ablation that no derivation
+  # step actually used (a "vacuous premise"), re-derive up to max_cycles
+  # times targeting only what's still vacuous, before accepting the rest.
+  # No effect on evidence_method: historic (no premise-dependency graph
+  # to check) or computational experiments.
+  derivation_refine:
+    enabled: true
+    max_cycles: 5
+
 # === Prompts ===
 # Customize LLM prompts by pointing to your own YAML file.
 # Copy prompts.default.yaml, edit the prompts you want, and set the path here.

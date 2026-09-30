@@ -267,7 +267,7 @@ def verify_paper(
             )
             result.unverified_numbers.append(unv)
 
-            # Non-computational (historic) papers have no experiment
+            # Non-computational (historic/derived) papers have no experiment
             # output to match a bare number against — a number reproduced
             # from a verified quote is already covered above (registered
             # into registry.values by VerifiedRegistry.from_evidence), and
@@ -295,8 +295,8 @@ def verify_paper(
     # 5c. History domains (evidence_method=historic): check quoted passages
     # against verified_quotes. Only runs when the registry actually has
     # quotes, so computational papers (which quote prior authors freely in
-    # Related Work, unrelated to this project's own evidence) see no
-    # behavior change.
+    # Related Work, unrelated to this project's own evidence) and theory/
+    # derived papers (no external quotes) see no behavior change.
     if registry.verified_quotes:
         result.unverified_quotes, result.total_quotes_checked, quote_strict_violations = (
             _check_quotes(tex_text, registry, sections, strict_sections)

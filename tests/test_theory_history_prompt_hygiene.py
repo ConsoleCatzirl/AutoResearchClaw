@@ -1,15 +1,18 @@
-"""Hygiene tests for the history prompt bank.
+"""Hygiene tests for the theory and history prompt banks.
 
 Covers:
 
-* **ML-leakage scanner** — every rendered history stage prompt must
+* **ML-leakage scanner** — every rendered theory/history stage prompt must
   be free of the ML-venue vocabulary that motivated the fork (broader
   impact, reproducibility checklist, benchmark ablations, NeurIPS/ICML, …).
-* **Bank wiring** — ``PromptManager(domain="history")`` loads the history
-  bank and ``_prompt_bank_domain_from_config`` routes to it.
-* **Debate roles** — history-specific personas, not the ML/HEP ones.
-* **``_write_paper_sections``** — ``is_history=True`` produces the
-  argument-and-textual-evidence structure, not IMRAD/HEP.
+* **Bank wiring** — ``PromptManager(domain=...)`` loads the theory bank for
+  "theory" and the history bank for "history", and
+  ``_prompt_bank_domain_from_config`` routes to each.
+* **Debate roles** — theory/history-specific personas, not the ML/HEP ones.
+* **``_write_paper_sections``** — ``is_theory=True`` produces the
+  derivation-and-dialectical-argument section structure; ``is_history=True``
+  produces the argument-and-textual-evidence structure. Neither is
+  IMRAD/HEP.
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ from researchclaw.prompts import PromptManager
 
 _STAGE_VARS = {
     "topic": "the epistemic status of a priori moral knowledge",
-    "domains": "history",
+    "domains": "theory",
     "cards_context": "Previous scholarship on the topic...",
     "synthesis": "Synthesis placeholder body.",
     "hypotheses": "H1: the received view underdetermines the historical record.",
@@ -66,7 +69,7 @@ _ML_LEAKAGE_TERMS = (
     r"\bhyperparameter\b",
 )
 
-# Stages actually overridden for the history bank (see each
+# Stages actually overridden for the theory/history banks (see each
 # module's docstring) — the rest are intentionally inherited unchanged
 # from the ML bank and are expected to still contain ML vocabulary.
 _OVERRIDDEN_STAGES = {
@@ -108,7 +111,7 @@ def _all_bank_texts(domain: str) -> list[tuple[str, str]]:
     return out
 
 
-@pytest.mark.parametrize("domain", ["history"])
+@pytest.mark.parametrize("domain", ["theory", "history"])
 def test_bank_has_no_ml_leakage(domain: str) -> None:
     offenders: list[tuple[str, str, str]] = []
     for label, text in _all_bank_texts(domain):
@@ -127,7 +130,7 @@ def test_bank_has_no_ml_leakage(domain: str) -> None:
     )
 
 
-@pytest.mark.parametrize("domain", ["history"])
+@pytest.mark.parametrize("domain", ["theory", "history"])
 def test_prompt_manager_loads_correct_bank(domain: str) -> None:
     pm = PromptManager(domain=domain)
     assert pm.domain == domain
@@ -136,7 +139,13 @@ def test_prompt_manager_loads_correct_bank(domain: str) -> None:
     assert pm.system("paper_outline") != pm_ml.system("paper_outline")
 
 
-@pytest.mark.parametrize("domain", ["history"])
+def test_theory_and_history_banks_differ() -> None:
+    pm_theory = PromptManager(domain="theory")
+    pm_history = PromptManager(domain="history")
+    assert pm_theory.system("paper_draft") != pm_history.system("paper_draft")
+
+
+@pytest.mark.parametrize("domain", ["theory", "history"])
 def test_bank_inherits_literature_stages_from_ml(
     domain: str, tmp_path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -155,11 +164,21 @@ def test_bank_inherits_literature_stages_from_ml(
         assert pm.system(stage) == pm_ml.system(stage)
 
 
-@pytest.mark.parametrize("domain", ["history"])
+@pytest.mark.parametrize("domain", ["theory", "history"])
 def test_stage_names_match_ml(domain: str) -> None:
     pm = PromptManager(domain=domain)
     pm_ml = PromptManager(domain="ml")
     assert pm.stage_names() == pm_ml.stage_names()
+
+
+def test_theory_debate_role_names() -> None:
+    pm = PromptManager(domain="theory")
+    assert set(pm.debate_roles_hypothesis().keys()) == {
+        "dialectician", "formalist", "critical_historian",
+    }
+    assert set(pm.debate_roles_analysis().keys()) == {
+        "advocate", "skeptic", "methodologist",
+    }
 
 
 def test_history_debate_role_names() -> None:
@@ -178,6 +197,12 @@ def test_history_debate_role_names() -> None:
 
 
 class TestPromptBankDomainRouting:
+    def test_explicit_profile_theory(self) -> None:
+        from researchclaw.pipeline._domain import _prompt_bank_domain_from_config
+        cfg = MagicMock()
+        cfg.project.profile = "theory"
+        assert _prompt_bank_domain_from_config(cfg) == "theory"
+
     def test_explicit_profile_history(self) -> None:
         from researchclaw.pipeline._domain import _prompt_bank_domain_from_config
         cfg = MagicMock()
@@ -198,7 +223,7 @@ class TestPromptBankDomainRouting:
 
 
 # ---------------------------------------------------------------------------
-# _write_paper_sections(is_history=True)
+# _write_paper_sections(is_history=True / is_theory=True)
 # ---------------------------------------------------------------------------
 
 
@@ -242,6 +267,52 @@ class TestWritePaperSectionsHistory:
         assert "## Historiographical Background" in draft
         assert "## Argument" in draft
         assert "## Objections and Replies" in draft
+        assert "## Conclusion" in draft
+        call1_prompt = llm.calls[0][-1]["content"]
+        assert "Related Work" not in call1_prompt
+        assert "Method" not in call1_prompt
+
+
+class TestWritePaperSectionsTheory:
+    def test_produces_derivation_structure(self) -> None:
+        from researchclaw.pipeline.stage_impls import _paper_writing as rc
+
+        parts = [
+            "# Test Title\n\n## Abstract\nTest abstract.\n\n## Introduction\nTest intro."
+            "\n\n## Prior Framework\nTest framework.",
+            "## Derivation\nTest derivation body.",
+            "## Discussion of Implications and Limitations\nTest discussion.\n\n"
+            "## Conclusion\nTest conclusion.",
+        ]
+
+        class MultiCallLLM:
+            def __init__(self):
+                self.calls: list = []
+
+            def chat(self, messages, **kwargs):
+                self.calls.append(messages)
+                from researchclaw.llm.client import LLMResponse
+                idx = len(self.calls) - 1
+                return LLMResponse(content=parts[min(idx, 2)], model="fake")
+
+        llm = MultiCallLLM()
+        pm = PromptManager(domain="theory")
+
+        draft = rc._write_paper_sections(
+            llm=llm,
+            pm=pm,
+            preamble="Test preamble",
+            topic_constraint="",
+            exp_metrics_instruction="",
+            citation_instruction="",
+            outline="Test outline",
+            is_theory=True,
+        )
+
+        assert len(llm.calls) == 3
+        assert "## Prior Framework" in draft
+        assert "## Derivation" in draft
+        assert "## Discussion of Implications and Limitations" in draft
         assert "## Conclusion" in draft
         call1_prompt = llm.calls[0][-1]["content"]
         assert "Related Work" not in call1_prompt
