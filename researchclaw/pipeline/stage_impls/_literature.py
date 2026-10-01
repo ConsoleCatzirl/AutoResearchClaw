@@ -151,6 +151,27 @@ def _extract_plan_year_min(plan: object, *, default: int) -> int:
     return default
 
 
+def _literature_search_kwargs(config: RCConfig) -> dict[str, Any]:
+    """Backend/credential/filter kwargs shared by every ``search_papers_multi_query``
+    call (Stage 4 collect and Stage 5 widen), so both honor the same config."""
+    lit = config.literature_search
+    return {
+        "limit_per_query": lit.max_results_per_query,
+        "sources": lit.sources,
+        "s2_api_key": (
+            lit.s2_api_key
+            or config.llm.s2_api_key
+            or os.environ.get(lit.s2_api_key_env, "")
+        ),
+        "openalex_email": lit.openalex_email,
+        "openalex_api_key": (
+            lit.openalex_api_key or os.environ.get(lit.openalex_api_key_env, "")
+        ),
+        "inter_query_delay": lit.inter_query_delay_sec,
+        "openalex_concept_ids": config.literature_filters.openalex_concept_ids,
+    }
+
+
 def _execute_search_strategy(
     stage_dir: Path,
     run_dir: Path,
@@ -507,6 +528,79 @@ def _execute_search_strategy(
     )
 
 
+def _resolve_collect_year_min(
+    plan_text: str | None, queries_year_min: int
+) -> tuple[int, str | None]:
+    """Reconcile ``year_min`` from ``search_plan.yaml`` vs ``queries.json``.
+
+    The plan is the human-editable artifact: when its ``filters.min_year``
+    disagrees with ``queries.json``'s ``year_min``, the plan wins so manual
+    post-edits propagate. Malformed plan YAML falls through to the queries
+    value with a diagnostic.
+
+    Returns ``(resolved_year_min, warning_or_none)``. The caller decides
+    whether to log/surface the warning.
+    """
+    if not plan_text:
+        return queries_year_min, None
+    try:
+        plan_data = yaml.safe_load(plan_text)
+    except yaml.YAMLError as exc:
+        return queries_year_min, (
+            f"search_plan.yaml unparseable ({exc.__class__.__name__}); "
+            f"falling back to queries.json year_min={queries_year_min}"
+        )
+    plan_year_min = _extract_plan_year_min(plan_data, default=queries_year_min)
+    if plan_year_min != queries_year_min:
+        return plan_year_min, (
+            f"search_plan.yaml filters.min_year={plan_year_min} overrides "
+            f"queries.json year_min={queries_year_min}. The plan is the "
+            f"canonical artifact for filters; queries.json was likely stale "
+            f"(e.g. manual edit not propagated)."
+        )
+    return queries_year_min, None
+
+
+def _apply_post_collect_filters(
+    papers: list[Any], lf: Any,
+) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
+    """Apply config-driven post-collect filters (require_abstract,
+    max_citation_count) to a list of `Paper` objects, returning
+    (candidate_dicts, bibtex_entries, stats).
+
+    Extracted from Stage 4's original inline block so Stage 5's widen pass
+    (see `_execute_literature_screen`) can run a second real-API search
+    through the identical filtering logic without duplicating it.
+    """
+    candidates: list[dict[str, Any]] = []
+    bibtex_entries: list[str] = []
+    dropped_no_abstract = 0
+    dropped_citation_cap = 0
+    src_counts: dict[str, int] = {}
+    for p in papers:
+        if lf.require_abstract and not (p.abstract or "").strip():
+            dropped_no_abstract += 1
+            continue
+        if (
+            lf.max_citation_count is not None
+            and p.citation_count > lf.max_citation_count
+        ):
+            dropped_citation_cap += 1
+            continue
+        src_counts[p.source] = src_counts.get(p.source, 0) + 1
+        d = p.to_dict()
+        d["collected_at"] = _utcnow_iso()
+        candidates.append(d)
+        bibtex_entries.append(p.to_bibtex())
+    stats = {
+        "kept": len(candidates),
+        "dropped_no_abstract": dropped_no_abstract,
+        "dropped_citation_cap": dropped_citation_cap,
+        "src_counts": src_counts,
+    }
+    return candidates, bibtex_entries, stats
+
+
 def _execute_literature_collect(
     stage_dir: Path,
     run_dir: Path,
@@ -523,7 +617,40 @@ def _execute_literature_collect(
     queries_text = _read_prior_artifact(run_dir, "queries.json")
     queries_data = _safe_json_loads(queries_text or "{}", {})
     queries: list[str] = queries_data.get("queries", [topic])
-    year_min: int = queries_data.get("year_min", 2020)
+    # An explicit null means "no year filter" (0), same as in the plan.
+    year_min: int = queries_data.get("year_min", 2020) or 0
+
+    # Reconcile year_min with search_plan.yaml. The plan is the
+    # human-editable artifact: if someone post-edits filters.min_year there
+    # (or the LLM produces a plan whose year_min differs from queries.json
+    # for any reason), we should honor the plan rather than silently using
+    # the stale queries.json value. See `_resolve_collect_year_min`.
+    plan_text = _read_prior_artifact(run_dir, "search_plan.yaml")
+    year_min, year_min_warning = _resolve_collect_year_min(plan_text, year_min)
+    if year_min_warning:
+        logger.warning("Stage 4: %s", year_min_warning)
+
+    # Pull arxiv_categories from search_plan.yaml so the category
+    # restriction the planner declared actually reaches the arXiv dispatch
+    # (previously this list was silently ignored, letting unrelated
+    # categories leak into non-ML runs).
+    arxiv_categories: tuple[str, ...] = ()
+    if plan_text:
+        try:
+            _parsed_plan = yaml.safe_load(plan_text) or {}
+            _cats = (
+                _parsed_plan.get("arxiv_categories") or ()
+                if isinstance(_parsed_plan, dict) else ()
+            )
+            if isinstance(_cats, (list, tuple)):
+                arxiv_categories = tuple(
+                    str(c).strip() for c in _cats if str(c).strip()
+                )
+        except yaml.YAMLError:
+            logger.warning(
+                "Stage 4: search_plan.yaml unparseable for arxiv_categories; "
+                "skipping arXiv category filter",
+            )
 
     # --- Try real API search first ---
     candidates: list[dict[str, Any]] = []
@@ -539,15 +666,6 @@ def _execute_literature_collect(
         # Expand queries for broader coverage
         expanded_queries = _expand_search_queries(queries, config.research.topic)
         literature_config = config.literature_search
-        s2_api_key = (
-            literature_config.s2_api_key
-            or config.llm.s2_api_key
-            or os.environ.get(literature_config.s2_api_key_env, "")
-        )
-        openalex_api_key = (
-            literature_config.openalex_api_key
-            or os.environ.get(literature_config.openalex_api_key_env, "")
-        )
         logger.info(
             "[literature] Searching %d queries (expanded from %d) "
             "across %s",
@@ -557,27 +675,26 @@ def _execute_literature_collect(
         )
         papers = search_papers_multi_query(
             expanded_queries,
-            limit_per_query=literature_config.max_results_per_query,
-            sources=literature_config.sources,
             year_min=year_min,
-            s2_api_key=s2_api_key,
-            openalex_email=literature_config.openalex_email,
-            openalex_api_key=openalex_api_key,
-            inter_query_delay=literature_config.inter_query_delay_sec,
+            arxiv_categories=arxiv_categories,
+            **_literature_search_kwargs(config),
         )
         if papers:
             real_search_succeeded = True
-            # Count by source
-            src_counts: dict[str, int] = {}
-            for p in papers:
-                src_counts[p.source] = src_counts.get(p.source, 0) + 1
-                d = p.to_dict()
-                d["collected_at"] = _utcnow_iso()
-                candidates.append(d)
-                bibtex_entries.append(p.to_bibtex())
-            src_str = ", ".join(f"{s}: {n}" for s, n in src_counts.items())
+            filtered_candidates, filtered_bibtex, filter_stats = (
+                _apply_post_collect_filters(papers, config.literature_filters)
+            )
+            candidates.extend(filtered_candidates)
+            bibtex_entries.extend(filtered_bibtex)
+            src_str = ", ".join(
+                f"{s}: {n}" for s, n in filter_stats["src_counts"].items()
+            )
             logger.info(
-                "[literature] Found %d papers (%s)", len(papers), src_str
+                "[literature] Found %d papers; kept %d after filters "
+                "(no-abstract=%d, citation-cap=%d) — %s",
+                len(papers), filter_stats["kept"],
+                filter_stats["dropped_no_abstract"],
+                filter_stats["dropped_citation_cap"], src_str,
             )
     except Exception:  # noqa: BLE001
         logger.warning(
@@ -588,7 +705,10 @@ def _execute_literature_collect(
     # --- Inject foundational/seminal papers ---
     try:
         from researchclaw.data import load_seminal_papers
-        seminal = load_seminal_papers(topic)
+        seminal = load_seminal_papers(
+            topic,
+            seed_path=config.literature_filters.seed_file or None,
+        )
         if seminal:
             _existing_titles = {c.get("title", "").lower() for c in candidates}
             _injected = 0
@@ -598,7 +718,7 @@ def _execute_literature_collect(
                         "id": f"seminal-{sp.get('cite_key', '')}",
                         "title": sp.get("title", ""),
                         "source": "seminal_library",
-                        "url": "",
+                        "url": sp.get("url", ""),
                         "year": sp.get("year", 2020),
                         "abstract": f"Foundational paper on {', '.join(sp.get('keywords', [])[:3])}.",
                         "authors": [{"name": sp.get("authors", "")}],
@@ -621,13 +741,12 @@ def _execute_literature_collect(
     # Gutendex with HTTP 414), capped so a long query list doesn't multiply
     # this stage's external request count.
     _PRIMARY_SOURCE_QUERY_CAP = 10
-    _primary_year_min = year_min or 0  # null / 0 = unrestricted
-    if _primary_year_min < PRIMARY_SOURCE_YEAR_THRESHOLD:
+    if year_min < PRIMARY_SOURCE_YEAR_THRESHOLD:
         try:
             _existing_titles = {c.get("title", "").lower() for c in candidates}
             _injected_primary = 0
             for _pq in queries[:_PRIMARY_SOURCE_QUERY_CAP]:
-                for p in search_primary_sources(_pq, year_min=_primary_year_min, limit=3):
+                for p in search_primary_sources(_pq, year_min=year_min, limit=3):
                     if p.title.lower() in _existing_titles:
                         continue
                     d = p.to_dict()
