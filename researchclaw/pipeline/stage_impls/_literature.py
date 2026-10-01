@@ -47,6 +47,34 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
+def _parse_card_markdown(text: str) -> dict[str, str]:
+    """Parse a knowledge-extract card's ``## Field`` blocks back into a dict.
+
+    Keys are lowercased to match the lowercase field names used throughout
+    ``_execute_knowledge_extract`` (the file itself titlecases them for
+    display via ``key.title()``).
+    """
+    fields: dict[str, str] = {}
+    current_key: str | None = None
+    current_lines: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("## "):
+            if current_key is not None:
+                fields[current_key] = "\n".join(current_lines).strip()
+            current_key = line[3:].strip().lower()
+            current_lines = []
+        else:
+            current_lines.append(line)
+    if current_key is not None:
+        fields[current_key] = "\n".join(current_lines).strip()
+    return fields
+
+
+def _card_is_complete(parsed: dict[str, str], required_fields: tuple[str, ...]) -> bool:
+    """True if every required field is present and non-empty in a parsed card."""
+    return all(parsed.get(field, "").strip() for field in required_fields)
+
+
 def _expand_search_queries(queries: list[str], topic: str) -> list[str]:
     """Expand search queries for broader literature coverage.
 
@@ -1993,6 +2021,7 @@ def _execute_knowledge_extract(
     # the LLM-extracted abstract summary.
     _shortlist_rows = _parse_jsonl_rows(shortlist)
     _source_by_cite_key: dict[str, dict[str, str]] = {}
+    _scores_by_cite_key: dict[str, dict[str, float]] = {}
     for _row in _shortlist_rows:
         _ck = str(_row.get("cite_key", "")).strip()
         if _ck:
@@ -2000,20 +2029,65 @@ def _execute_knowledge_extract(
                 "url": str(_row.get("url", "")).strip(),
                 "doi": str(_row.get("doi", "")).strip(),
             }
+            # Kept in a sidecar rather than in the card .md files, which are
+            # sent verbatim as LLM context downstream.
+            try:
+                _scores_by_cite_key[_ck] = {
+                    "relevance_score": float(_row.get("relevance_score", 0.0) or 0.0),
+                    "quality_score": float(_row.get("quality_score", 0.0) or 0.0),
+                }
+            except (TypeError, ValueError):
+                _scores_by_cite_key[_ck] = {"relevance_score": 0.0, "quality_score": 0.0}
 
-    # Inject web context from Stage 4 if available
+    # Web context from Stage 4, if available; appended to the LLM shortlist
+    # below, only when there is something left to extract.
     web_context = _read_prior_artifact(run_dir, "web_context.md") or ""
-    if web_context:
-        shortlist = shortlist + "\n\n--- Web Search Context ---\n" + web_context[:10_000]
 
     cards_dir = stage_dir / "cards"
-    # Clear stale cards from prior runs so old files don't pile up alongside
-    # fresh ones (cards were once named `card-N.md`; they are now
-    # `<cite_key>.md`, and without cleanup a rerun leaves both).
-    if cards_dir.is_dir():
-        for old in cards_dir.glob("*.md"):
-            old.unlink()
     cards_dir.mkdir(parents=True, exist_ok=True)
+
+    # Reuse cards from this stage's own previous version, if any.
+    # auto_version_completed_stage() snapshots a prior completed run of
+    # THIS stage to stage-06_v{k}/ before re-execution, so a manual rerun
+    # otherwise starts cards_dir empty and re-extracts (LLM call) every
+    # source from scratch, including ones that reappear unchanged in the new
+    # shortlist. Card reuse is strictly additive: every prior card is copied
+    # forward regardless of whether its cite_key is still in the current
+    # shortlist. A source a shortlist rerun drops is very often a
+    # screening/dedup artifact rather than a deliberate exclusion, and
+    # losing its card permanently compounds an invisible mistake. Downstream
+    # stages are free to ignore a card that no longer matches the current
+    # shortlist: a cheap, visible filtering decision, unlike silent deletion.
+    _prev_cards_dir = latest_own_version_dir(run_dir, int(Stage.KNOWLEDGE_EXTRACT))
+    if _prev_cards_dir is not None:
+        import shutil as _shutil
+        _prev_cards_subdir = _prev_cards_dir / "cards"
+        _reused_cards = 0
+        for _prev_card in sorted(_prev_cards_subdir.glob("*.md")) if _prev_cards_subdir.is_dir() else []:
+            _dest = cards_dir / _prev_card.name
+            if _dest.exists():
+                continue
+            _shutil.copy2(_prev_card, _dest)
+            _reused_cards += 1
+        if _reused_cards:
+            logger.info(
+                "Stage 6: Carried forward %d card(s) from this stage's "
+                "previous version (additive — kept even if no longer in "
+                "the current shortlist)",
+                _reused_cards,
+            )
+        # Scores travel with the cards across the same rerun chain: merge
+        # the previous version's card_scores.json forward, current run's
+        # value wins on conflict (a re-screened source may have gotten a
+        # revised score).
+        _prev_scores_path = _prev_cards_dir / "card_scores.json"
+        if _prev_scores_path.is_file():
+            try:
+                _prev_scores = json.loads(_prev_scores_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                _prev_scores = {}
+            for _ck, _sc in _prev_scores.items():
+                _scores_by_cite_key.setdefault(_ck, _sc)
 
     # Non-computational domains get a card schema built around argument and
     # evidence rather than problem/method/data/metrics — see the matching
@@ -2030,8 +2104,43 @@ def _execute_knowledge_extract(
         _card_fields = ("cite_key", "problem", "method", "data", "metrics", "findings",
                         "limitations", "citation")
 
+    # Resume support: a card already on disk with every required field for
+    # the current schema populated is left untouched — its cite_key is
+    # excluded from the LLM prompt and the fallback loops below, so a
+    # resumed run (e.g. after a mid-stage failure, or a deliberate re-run
+    # following a schema/profile change) only pays for what's actually
+    # missing or incomplete rather than regenerating every card from
+    # scratch. Cards are never deleted here for merely falling out of the
+    # current shortlist (kept additive — see the copy-forward above); only
+    # genuinely malformed/keyless files are removed, which also cleans up
+    # the pre-cite_key-filename naming convention (`card-N.md` / `N.md`,
+    # which has no Cite_Key field and so is never in _source_by_cite_key).
+    _existing_complete_keys: set[str] = set()
+    for _card_path in sorted(cards_dir.glob("*.md")):
+        _parsed_card = _parse_card_markdown(_card_path.read_text(encoding="utf-8"))
+        _existing_key = _parsed_card.get("cite_key", "").strip()
+        if not _existing_key:
+            _card_path.unlink()
+            continue
+        if _existing_key not in _source_by_cite_key:
+            # No longer in the current shortlist — kept on disk (additive),
+            # but not eligible to be skipped-as-complete against a schema
+            # driven by rows that no longer include it.
+            continue
+        if _card_is_complete(_parsed_card, _card_fields):
+            _existing_complete_keys.add(_existing_key)
+
+    _all_rows = _shortlist_rows
+    _pending_rows = [
+        row for row in _all_rows
+        if str(row.get("cite_key", "")).strip() not in _existing_complete_keys
+    ]
+    shortlist = "\n".join(json.dumps(row, ensure_ascii=False) for row in _pending_rows)
+    if web_context and _pending_rows:
+        shortlist = shortlist + "\n\n--- Web Search Context ---\n" + web_context[:10_000]
+
     cards: list[dict[str, Any]] = []
-    if llm is not None:
+    if llm is not None and _pending_rows:
         _pm = prompts or PromptManager()
         _overlay = _get_evolution_overlay(run_dir, "knowledge_extract")
         sp = _pm.for_stage("knowledge_extract", evolution_overlay=_overlay, shortlist=shortlist)
@@ -2045,8 +2154,8 @@ def _execute_knowledge_extract(
         payload = _safe_json_loads(resp.content, {})
         if isinstance(payload, dict) and isinstance(payload.get("cards"), list):
             cards = [item for item in payload["cards"] if isinstance(item, dict)]
-    if not cards:
-        rows = _parse_jsonl_rows(shortlist)
+    if not cards and _pending_rows:
+        rows = _pending_rows
         for idx, paper in enumerate(rows[:6]):
             title = str(paper.get("title", f"Paper {idx + 1}"))
             if _evidence_method_ke == "derived":
@@ -2095,10 +2204,10 @@ def _execute_knowledge_extract(
     # with a genuine `abstract_is_real` were already offered to the LLM like
     # any other row; only rows still missing a card after that get a
     # code-generated bibliographic card here.
-    _covered_keys = {
+    _covered_keys = _existing_complete_keys | {
         str(c.get("cite_key", "")).strip() for c in cards if c.get("cite_key")
     }
-    for _row in _shortlist_rows:
+    for _row in _pending_rows:
         if _row.get("source") != "seed_preserved":
             continue
         _cite_key = str(_row.get("cite_key", "")).strip()
@@ -2169,9 +2278,13 @@ def _execute_knowledge_extract(
             parts.append(str(card.get(key, "")))
             parts.append("")
         (cards_dir / f"{name}.md").write_text("\n".join(parts), encoding="utf-8")
+
+    (stage_dir / "card_scores.json").write_text(
+        json.dumps(_scores_by_cite_key, indent=2, sort_keys=True), encoding="utf-8",
+    )
     return StageResult(
         stage=Stage.KNOWLEDGE_EXTRACT,
         status=StageStatus.DONE,
-        artifacts=("cards/",),
-        evidence_refs=("stage-06/cards/",),
+        artifacts=("cards/", "card_scores.json"),
+        evidence_refs=("stage-06/cards/", "stage-06/card_scores.json"),
     )
