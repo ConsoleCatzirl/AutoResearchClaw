@@ -1511,6 +1511,35 @@ def _execute_literature_screen(
         _queries_data.get("year_min", 0) if isinstance(_queries_data, dict) else 0
     ) or 0
 
+    # On a Stage 5 rerun (e.g. a re-collect that widened the pool),
+    # previously-accepted shortlist rows are carried forward unconditionally
+    # rather than re-screened from a blank slate. A full-pool re-screen has no
+    # memory of what it accepted last time and the LLM call is not
+    # deterministic, so it is not guaranteed to end up a superset even when
+    # the pool only grew; and every previously-accepted candidate would
+    # otherwise still consume `_MAX_CANDIDATES_CHARS` budget a targeted rerun
+    # would rather spend on its new candidates. Matched by cite_key, falling
+    # back to normalised title for a keyless row.
+    _prev_shortlist_by_key: dict[str, dict[str, Any]] = {}
+    _prev_screen_dir = latest_own_version_dir(run_dir, int(Stage.LITERATURE_SCREEN))
+    if _prev_screen_dir is not None:
+        _prev_shortlist_path = _prev_screen_dir / "shortlist.jsonl"
+        if _prev_shortlist_path.is_file():
+            for _prow in _parse_jsonl_rows(_prev_shortlist_path.read_text(encoding="utf-8")):
+                _pkey = (
+                    str(_prow.get("cite_key", "")).strip()
+                    or str(_prow.get("title", "")).lower().strip()
+                )
+                if _pkey:
+                    _prev_shortlist_by_key[_pkey] = _prow
+        if _prev_shortlist_by_key:
+            logger.info(
+                "Stage 5: %d previously-accepted shortlist row(s) will be "
+                "carried forward; only candidates new since the previous "
+                "version are screened",
+                len(_prev_shortlist_by_key),
+            )
+
     # --- P1-1: keyword relevance pre-filter ---
     # Before LLM screening, drop papers whose title+abstract share no keywords
     # with the research topic.  This catches cross-domain noise cheaply.
@@ -1519,10 +1548,18 @@ def _execute_literature_screen(
     )
     filtered_rows: list[dict[str, Any]] = []
     dropped_count = 0
+    _new_since_prev_count = 0
     for raw_line in candidates_text.strip().splitlines():
         row = _safe_json_loads(raw_line, {})
         if not isinstance(row, dict):
             continue
+        _row_key = (
+            str(row.get("cite_key", "")).strip()
+            or str(row.get("title", "")).lower().strip()
+        )
+        if _row_key and _row_key in _prev_shortlist_by_key:
+            continue  # already accepted last version; carried forward below
+        _new_since_prev_count += 1
         title = str(row.get("title", "")).lower()
         abstract = str(row.get("abstract", "")).lower()
         text_blob = f"{title} {abstract}"
@@ -1536,8 +1573,18 @@ def _execute_literature_screen(
         else:
             dropped_count += 1
     # If pre-filter dropped everything, fall back to original (safety valve)
-    if not filtered_rows:
-        filtered_rows = _parse_jsonl_rows(candidates_text)
+    # -- but only when there were new candidates to fall back to. When every
+    # candidate was already carried forward (_new_since_prev_count == 0) an
+    # empty filtered_rows is correct: there is nothing new to screen.
+    if not filtered_rows and _new_since_prev_count:
+        filtered_rows = [
+            r for r in _parse_jsonl_rows(candidates_text)
+            if (
+                str(r.get("cite_key", "")).strip()
+                or str(r.get("title", "")).lower().strip()
+            )
+            not in _prev_shortlist_by_key
+        ]
     # Sort by keyword overlap (descending) before the char cap below drops
     # anything — candidates arrive in raw search order (whichever query/
     # source happened to return them), not relevance order. Without this,
@@ -1575,7 +1622,7 @@ def _execute_literature_screen(
     shortlist: list[dict[str, Any]] = []
     model_rejected_all = False
     parse_failed = False
-    if llm is not None:
+    if llm is not None and _new_since_prev_count:
         _pm = prompts or PromptManager()
         _overlay = _get_evolution_overlay(run_dir, "literature_screen")
         sp = _pm.for_stage(
@@ -1651,10 +1698,14 @@ def _execute_literature_screen(
     # candidate pool was too thin. Supplemental rows are relevance-ranked
     # (see the backfill block below), so the quality dilution is bounded.
     _MIN_SHORTLIST = 15
-    if model_rejected_all:
+    if model_rejected_all and not _prev_shortlist_by_key:
         # Strict screen returned an empty shortlist — do not backfill with
         # rejected papers. Pause the pipeline so the user can decide whether
-        # to refine the search or accept the rejection.
+        # to refine the search or accept the rejection. When previously-
+        # accepted rows exist (a rerun), the LLM rejecting every *new*
+        # candidate is not a failure: nothing new qualified this time, so we
+        # fall through and keep the carried-forward base instead of pausing a
+        # pipeline that already has a healthy shortlist.
         (stage_dir / "screen_meta.json").write_text(
             json.dumps(
                 {
@@ -1683,6 +1734,27 @@ def _execute_literature_screen(
             evidence_refs=("stage-05/screen_meta.json",),
             decision="rejected_all",
         )
+
+    # Merge carried-forward rows back in now, before the _MIN_SHORTLIST
+    # backstop below: a healthy carried-forward base counts toward the floor,
+    # so a rerun that found only a couple of new sources does not trigger an
+    # unnecessary widen pass on top of them.
+    if _prev_shortlist_by_key:
+        _shortlist_keys = {
+            str(s.get("cite_key", "")).strip() or str(s.get("title", "")).lower().strip()
+            for s in shortlist
+        }
+        _carried_forward = 0
+        for _pkey, _prow in _prev_shortlist_by_key.items():
+            if _pkey not in _shortlist_keys:
+                shortlist.append(_prow)
+                _carried_forward += 1
+        if _carried_forward:
+            logger.info(
+                "Stage 5: carried forward %d previously-accepted row(s) "
+                "into this version's shortlist (%d newly accepted this run)",
+                _carried_forward, len(shortlist) - _carried_forward,
+            )
 
     widen_meta: dict[str, Any] | None = None
     if shortlist and len(shortlist) < _MIN_SHORTLIST and llm is not None:
