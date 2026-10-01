@@ -1518,6 +1518,249 @@ class TestHypothesisGenDebate:
         assert not (stage_dir / "perspectives").exists()
 
 
+class TestSynthesisCardDiffAndReuse:
+    """Stage 7 (_execute_synthesis) compares its own previous version's
+    Stage 6 cards against the current ones and, when most carried forward
+    unchanged, tells the LLM to update its own previous synthesis rather
+    than regenerate from scratch — see _CARD_OVERLAP_REUSE_THRESHOLD in
+    pipeline/stage_impls/_synthesis.py."""
+
+    def _write_cards(self, cards_dir: Path, cite_keys: list[str]) -> None:
+        cards_dir.mkdir(parents=True, exist_ok=True)
+        for ck in cite_keys:
+            (cards_dir / f"{ck}.md").write_text(f"# {ck}\ncontent", encoding="utf-8")
+
+    def test_diff_card_sets_no_previous_version(
+        self, tmp_path: Path,
+    ) -> None:
+        from researchclaw.pipeline.stage_impls._synthesis import _diff_card_sets
+
+        run_dir = tmp_path / "run"
+        cards_dir = run_dir / "stage-06" / "cards"
+        self._write_cards(cards_dir, ["a2020one", "b2021two"])
+
+        added, removed, common, overlap = _diff_card_sets(run_dir, str(cards_dir))
+        assert added == {"a2020one", "b2021two"}
+        assert removed == set()
+        assert common == set()
+        assert overlap == 0.0
+
+    def test_diff_card_sets_computes_overlap_against_previous_version(
+        self, tmp_path: Path,
+    ) -> None:
+        from researchclaw.pipeline.stage_impls._synthesis import _diff_card_sets
+
+        run_dir = tmp_path / "run"
+        prev_cards = run_dir / "stage-06_v1" / "cards"
+        self._write_cards(prev_cards, ["a2020one", "b2021two", "c2022three"])
+        cur_cards = run_dir / "stage-06" / "cards"
+        self._write_cards(cur_cards, ["a2020one", "b2021two", "d2023four"])
+
+        added, removed, common, overlap = _diff_card_sets(run_dir, str(cur_cards))
+        assert added == {"d2023four"}
+        assert removed == {"c2022three"}
+        assert common == {"a2020one", "b2021two"}
+        assert overlap == 2 / 3
+
+    def test_high_overlap_injects_previous_synthesis_and_flags_meta(
+        self, tmp_path: Path, rc_config: RCConfig, adapters: AdapterBundle,
+    ) -> None:
+        run_dir = tmp_path / "run"
+        # Previous version: 3 cards, 2 carried forward unchanged (67% overlap
+        # >= the 0.5 threshold).
+        prev_cards = run_dir / "stage-06_v1" / "cards"
+        self._write_cards(prev_cards, ["a2020one", "b2021two", "c2022three"])
+        (run_dir / "stage-07_v1").mkdir(parents=True)
+        (run_dir / "stage-07_v1" / "synthesis.md").write_text(
+            "# Synthesis\nPrevious cluster analysis.", encoding="utf-8",
+        )
+        cur_cards = run_dir / "stage-06" / "cards"
+        self._write_cards(cur_cards, ["a2020one", "b2021two", "d2023four"])
+
+        stage_dir = run_dir / "stage-07"
+        stage_dir.mkdir()
+        fake_llm = FakeLLMClient("# Synthesis\nUpdated.")
+        result = rc_executor._execute_synthesis(
+            stage_dir, run_dir, rc_config, adapters, llm=fake_llm,
+        )
+
+        assert result.status == StageStatus.DONE
+        assert "reuse_meta.json" in result.artifacts
+        meta = json.loads((stage_dir / "reuse_meta.json").read_text(encoding="utf-8"))
+        assert meta["previous_context_used"] is True
+        assert meta["cards_added"] == ["d2023four"]
+        assert meta["cards_removed"] == ["c2022three"]
+        assert meta["cards_common"] == 2
+
+        sent_content = fake_llm.calls[0][0]["content"]
+        assert "PREVIOUS SYNTHESIS" in sent_content
+        assert "Previous cluster analysis" in sent_content
+
+    def test_low_overlap_does_not_inject_previous_synthesis(
+        self, tmp_path: Path, rc_config: RCConfig, adapters: AdapterBundle,
+    ) -> None:
+        run_dir = tmp_path / "run"
+        # Previous version: 10 cards, only 1 carried forward (10% overlap,
+        # below the 0.5 threshold) -> too different to trust as continuation.
+        prev_cards = run_dir / "stage-06_v1" / "cards"
+        self._write_cards(prev_cards, [f"old{i}" for i in range(10)])
+        (run_dir / "stage-07_v1").mkdir(parents=True)
+        (run_dir / "stage-07_v1" / "synthesis.md").write_text(
+            "# Synthesis\nUNIQUE_MARKER_FROM_PREVIOUS_RUN.", encoding="utf-8",
+        )
+        cur_cards = run_dir / "stage-06" / "cards"
+        self._write_cards(cur_cards, ["old0"] + [f"new{i}" for i in range(9)])
+
+        stage_dir = run_dir / "stage-07"
+        stage_dir.mkdir()
+        fake_llm = FakeLLMClient("# Synthesis\nFresh.")
+        rc_executor._execute_synthesis(
+            stage_dir, run_dir, rc_config, adapters, llm=fake_llm,
+        )
+
+        meta = json.loads((stage_dir / "reuse_meta.json").read_text(encoding="utf-8"))
+        assert meta["previous_context_used"] is False
+        sent_content = fake_llm.calls[0][0]["content"]
+        assert "UNIQUE_MARKER_FROM_PREVIOUS_RUN" not in sent_content
+
+    def test_no_llm_still_writes_reuse_meta(
+        self, tmp_path: Path, rc_config: RCConfig, adapters: AdapterBundle,
+    ) -> None:
+        run_dir = tmp_path / "run"
+        cur_cards = run_dir / "stage-06" / "cards"
+        self._write_cards(cur_cards, ["a2020one"])
+        stage_dir = run_dir / "stage-07"
+        stage_dir.mkdir()
+
+        result = rc_executor._execute_synthesis(
+            stage_dir, run_dir, rc_config, adapters, llm=None,
+        )
+        assert result.status == StageStatus.DONE
+        meta = json.loads((stage_dir / "reuse_meta.json").read_text(encoding="utf-8"))
+        assert meta["previous_context_used"] is False
+
+
+class TestHypothesisGenReuse:
+    """Stage 8 carries Stage 7's continuity decision and synthesis changes into the final synthesize call."""
+
+    @pytest.fixture(autouse=True)
+    def _no_network_novelty_check(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # _execute_hypothesis_gen always runs check_novelty(), which makes real
+        # HTTP calls (with retries/backoff) to OpenAlex/CrossRef/PubMed/S2/arXiv.
+        # Stub it so these tests don't hang on/depend on live network access.
+        monkeypatch.setattr(
+            "researchclaw.literature.novelty.check_novelty",
+            lambda **kwargs: {
+                "topic": kwargs.get("topic", ""),
+                "hypotheses_checked": True,
+                "similar_papers_found": 0,
+                "novelty_score": 1.0,
+                "assessment": "novel",
+                "similar_papers": [],
+                "recommendation": "proceed",
+                "generated": False,
+            },
+        )
+
+    def test_reuses_previous_hypotheses_when_stage7_flags_continuation(
+        self, tmp_path: Path, rc_config: RCConfig, adapters: AdapterBundle,
+    ) -> None:
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        _write_prior_artifact(run_dir, 7, "synthesis.md", "# Synthesis\nUpdated gap.")
+        _write_prior_artifact(
+            run_dir, 7, "reuse_meta.json",
+            json.dumps({"previous_context_used": True}),
+        )
+        prev_stage8 = run_dir / "stage-08_v1"
+        prev_stage8.mkdir(parents=True)
+        (prev_stage8 / "hypotheses.md").write_text(
+            "# H1\nUNIQUE_PRIOR_HYPOTHESIS_MARKER", encoding="utf-8",
+        )
+        stage_dir = run_dir / "stage-08"
+        stage_dir.mkdir(parents=True)
+
+        fake_llm = FakeLLMClient("## H1\nRevised hypothesis")
+        result = rc_executor._execute_hypothesis_gen(
+            stage_dir, run_dir, rc_config, adapters, llm=fake_llm,
+        )
+
+        assert result.status == StageStatus.DONE
+        # Last call is the synthesize-perspectives call.
+        final_call_content = fake_llm.calls[-1][0]["content"]
+        assert "UNIQUE_PRIOR_HYPOTHESIS_MARKER" in final_call_content
+
+    def test_does_not_reuse_when_stage7_did_not_flag_continuation(
+        self, tmp_path: Path, rc_config: RCConfig, adapters: AdapterBundle,
+    ) -> None:
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        _write_prior_artifact(run_dir, 7, "synthesis.md", "# Synthesis\nFresh.")
+        _write_prior_artifact(
+            run_dir, 7, "reuse_meta.json",
+            json.dumps({"previous_context_used": False}),
+        )
+        prev_stage8 = run_dir / "stage-08_v1"
+        prev_stage8.mkdir(parents=True)
+        (prev_stage8 / "hypotheses.md").write_text(
+            "# H1\nUNIQUE_PRIOR_HYPOTHESIS_MARKER", encoding="utf-8",
+        )
+        stage_dir = run_dir / "stage-08"
+        stage_dir.mkdir(parents=True)
+
+        fake_llm = FakeLLMClient("## H1\nFresh hypothesis")
+        rc_executor._execute_hypothesis_gen(
+            stage_dir, run_dir, rc_config, adapters, llm=fake_llm,
+        )
+
+        final_call_content = fake_llm.calls[-1][0]["content"]
+        assert "UNIQUE_PRIOR_HYPOTHESIS_MARKER" not in final_call_content
+
+    def test_no_reuse_when_no_stage7_reuse_meta(
+        self, tmp_path: Path, rc_config: RCConfig, adapters: AdapterBundle,
+    ) -> None:
+        """No reuse_meta.json at all (e.g. an older run predating this
+        feature) must not error — just behaves like today."""
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        _write_prior_artifact(run_dir, 7, "synthesis.md", "# Synthesis\nGap.")
+        stage_dir = run_dir / "stage-08"
+        stage_dir.mkdir(parents=True)
+
+        fake_llm = FakeLLMClient("## H1\nHypothesis")
+        result = rc_executor._execute_hypothesis_gen(
+            stage_dir, run_dir, rc_config, adapters, llm=fake_llm,
+        )
+        assert result.status == StageStatus.DONE
+
+    def test_new_synthesis_content_is_called_out_for_its_own_hypothesis(
+        self, tmp_path: Path, rc_config: RCConfig, adapters: AdapterBundle,
+    ) -> None:
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        prev_stage7 = run_dir / "stage-07_v1"
+        prev_stage7.mkdir(parents=True)
+        (prev_stage7 / "synthesis.md").write_text(
+            "# Synthesis\n\nOld paragraph one.\n\nOld paragraph two.", encoding="utf-8",
+        )
+        _write_prior_artifact(
+            run_dir, 7, "synthesis.md",
+            "# Synthesis\n\nOld paragraph one.\n\nBRAND_NEW_DISPUTE_PARAGRAPH.",
+        )
+        stage_dir = run_dir / "stage-08"
+        stage_dir.mkdir(parents=True)
+
+        fake_llm = FakeLLMClient("## H1\nHypothesis")
+        rc_executor._execute_hypothesis_gen(
+            stage_dir, run_dir, rc_config, adapters, llm=fake_llm,
+        )
+
+        final_call_content = fake_llm.calls[-1][0]["content"]
+        assert "must be addressed" in final_call_content
+        assert "BRAND_NEW_DISPUTE_PARAGRAPH" in final_call_content
+        assert "Old paragraph one" not in final_call_content.split("must be addressed", 1)[1]
+
+
 class TestResultAnalysisDebate:
     def test_result_analysis_with_llm_creates_perspectives(
         self, tmp_path: Path, rc_config: RCConfig, adapters: AdapterBundle

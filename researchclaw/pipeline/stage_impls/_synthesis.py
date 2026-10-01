@@ -22,11 +22,18 @@ from researchclaw.pipeline._helpers import (
     _safe_filename,
     _synthesize_perspectives,
     _utcnow_iso,
+    latest_own_version_dir,
 )
 from researchclaw.pipeline.stages import Stage, StageStatus
 from researchclaw.prompts import PromptManager, _render
 
 logger = logging.getLogger(__name__)
+
+# Below this fraction of Stage 6 cards carried forward (by cite_key) from the
+# previous version, a rerun's card set has changed too much for the previous
+# synthesis/hypotheses to be a trustworthy continuation: start fresh rather
+# than risk anchoring the LLM on now-stale content.
+_CARD_OVERLAP_REUSE_THRESHOLD = 0.5
 
 # Max cards fed into the synthesis prompt as literal context. Stage 6 is
 # additive across reruns (a card is never deleted just because its source
@@ -109,6 +116,56 @@ def _select_synthesis_cards(
     )
 
 
+def _diff_card_sets(
+    run_dir: Path, cards_path: str,
+) -> tuple[set[str], set[str], set[str], float]:
+    """Compare current Stage 6 cards against this paper's own previous
+    version of Stage 6 (by cite_key = filename stem).
+
+    Returns (added, removed, common, overlap_fraction). overlap_fraction is
+    ``len(common) / len(old)`` — the share of the *previous* run's cards
+    still present now — or ``0.0`` if there is no previous version or it had
+    no cards (nothing to have overlapped with).
+    """
+    current = (
+        {p.stem for p in Path(cards_path).glob("*.md")} if cards_path else set()
+    )
+    prev_dir = latest_own_version_dir(run_dir, int(Stage.KNOWLEDGE_EXTRACT))
+    if prev_dir is None:
+        return current, set(), set(), 0.0
+    prev_cards_dir = prev_dir / "cards"
+    old = (
+        {p.stem for p in prev_cards_dir.glob("*.md")}
+        if prev_cards_dir.is_dir()
+        else set()
+    )
+    if not old:
+        return current, set(), set(), 0.0
+    common = current & old
+    added = current - old
+    removed = old - current
+    return added, removed, common, len(common) / len(old)
+
+
+def _diff_synthesis_paragraphs(old_text: str, new_text: str) -> str:
+    """Return paragraphs present in *new_text* but not in *old_text*.
+
+    Diffs at paragraph granularity (blank-line-separated blocks) rather than
+    line granularity: synthesis.md paragraphs are typically one long line
+    each, so a line-level diff would just flag the whole paragraph on any
+    edit anyway, but paragraph-level diffing also correctly ignores
+    paragraphs that merely moved position without changing content. A
+    paragraph counts as "new" if its exact text isn't in the old set — a
+    substantively edited paragraph therefore shows up in full (not as a
+    word-level patch), which is what a reader deciding "does an existing
+    hypothesis already cover this claim?" needs to see.
+    """
+    old_paras = {p.strip() for p in old_text.split("\n\n") if p.strip()}
+    new_paras = [p.strip() for p in new_text.split("\n\n") if p.strip()]
+    added = [p for p in new_paras if p not in old_paras]
+    return "\n\n".join(added)
+
+
 def _execute_synthesis(
     stage_dir: Path,
     run_dir: Path,
@@ -119,14 +176,56 @@ def _execute_synthesis(
     prompts: PromptManager | None = None,
 ) -> StageResult:
     cards_path = _read_prior_artifact(run_dir, "cards/") or ""
-    selected_cards, _, _, _ = _select_synthesis_cards(run_dir, cards_path, config)
+    selected_cards, shortlist_keys, pool_resurfaced, pool_gated_out = (
+        _select_synthesis_cards(run_dir, cards_path, config)
+    )
     cards_context = "\n\n".join(
         path.read_text(encoding="utf-8") for path in selected_cards
     )
 
+    # Cross-rerun reuse: if this run's own previous Stage 7 output exists and
+    # most of the cards it was based on are still here, tell the LLM what
+    # changed and ask it to update rather than regenerate from scratch, so a
+    # rerun after an upstream literature fix does not discard still-valid
+    # analysis (see auto_version_completed_stage for the versioning this
+    # depends on).
+    added, removed, common, overlap = _diff_card_sets(run_dir, cards_path)
+    # Stage 6 is additive, so `removed` is almost always empty and `added`
+    # conflates genuinely new shortlist cards with pool leftovers appearing
+    # on disk for the first time since the last diff. Split `added` against
+    # this run's actual shortlist so the continuity message stays meaningful.
+    shortlist_added = sorted(set(added) & set(shortlist_keys))
+    previous_context_used = False
+    prev_synthesis_dir = latest_own_version_dir(run_dir, int(Stage.SYNTHESIS))
+    if (
+        llm is not None
+        and overlap >= _CARD_OVERLAP_REUSE_THRESHOLD
+        and prev_synthesis_dir is not None
+    ):
+        prev_synthesis_path = prev_synthesis_dir / "synthesis.md"
+        if prev_synthesis_path.is_file():
+            previous_context_used = True
+
     if llm is not None:
         _pm = prompts or PromptManager()
         _overlay = _get_evolution_overlay(run_dir, "synthesis")
+        if previous_context_used:
+            prev_text = prev_synthesis_path.read_text(encoding="utf-8")
+            _overlay = _overlay + (
+                "\n\n---\nPREVIOUS SYNTHESIS (for continuity -- this run's own "
+                "prior output, most of whose source cards are unchanged):\n\n"
+                f"{prev_text}\n\n"
+                f"Cards newly shortlisted since then ({len(shortlist_added)}): "
+                f"{shortlist_added}\n"
+                f"Cards removed since then ({len(removed)}): {sorted(removed)}\n"
+                f"Cards resurfaced from the carried-over pool, score-gated "
+                f"({len(pool_resurfaced)}): {sorted(pool_resurfaced)}\n"
+                "Update the synthesis above to reflect these changes: preserve "
+                "clusters, gaps, and opportunities that are still valid, and "
+                "revise only what the newly-shortlisted/removed/resurfaced "
+                "cards actually affect. Do not discard sound prior analysis "
+                "just to produce different wording.\n---\n"
+            )
         sp = _pm.for_stage(
             "synthesis",
             evolution_overlay=_overlay,
@@ -162,11 +261,30 @@ Under-reported failure behavior under distribution shift.
 {_utcnow_iso()}
 """
     (stage_dir / "synthesis.md").write_text(synthesis_md, encoding="utf-8")
+    (stage_dir / "reuse_meta.json").write_text(
+        json.dumps(
+            {
+                "cards_added": sorted(added),
+                "cards_removed": sorted(removed),
+                "cards_common": len(common),
+                "overlap_fraction": round(overlap, 3),
+                "previous_context_used": previous_context_used,
+                # Selection-aware breakdown of "cards_added": genuinely new to
+                # the shortlist vs. a carried-over pool card (see
+                # _select_synthesis_cards) resurfacing for the first time.
+                "shortlist_added": shortlist_added,
+                "pool_resurfaced": sorted(pool_resurfaced),
+                "pool_gated_out": sorted(pool_gated_out),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     return StageResult(
         stage=Stage.SYNTHESIS,
         status=StageStatus.DONE,
-        artifacts=("synthesis.md",),
-        evidence_refs=("stage-07/synthesis.md",),
+        artifacts=("synthesis.md", "reuse_meta.json"),
+        evidence_refs=("stage-07/synthesis.md", "stage-07/reuse_meta.json"),
     )
 
 
@@ -180,6 +298,55 @@ def _execute_hypothesis_gen(
     prompts: PromptManager | None = None,
 ) -> StageResult:
     synthesis = _read_prior_artifact(run_dir, "synthesis.md") or ""
+
+    # Cross-rerun reuse: only if Stage 7 (run immediately before this) judged
+    # its own rerun a continuation do we carry the previous hypotheses.md
+    # forward as extra context for the final synthesize-perspectives call.
+    # Deliberately does NOT match individual debate roles across reruns: the
+    # active role set can differ by domain, so a previous role's perspective
+    # file is not reliably comparable to a current one.
+    previous_hypotheses_text: str | None = None
+    try:
+        _reuse_meta_path = run_dir / "stage-07" / "reuse_meta.json"
+        if _reuse_meta_path.is_file():
+            _reuse_meta = json.loads(_reuse_meta_path.read_text(encoding="utf-8"))
+            if _reuse_meta.get("previous_context_used"):
+                _prev_hyp_dir = latest_own_version_dir(
+                    run_dir, int(Stage.HYPOTHESIS_GEN)
+                )
+                if _prev_hyp_dir is not None:
+                    _prev_hyp_path = _prev_hyp_dir / "hypotheses.md"
+                    if _prev_hyp_path.is_file():
+                        previous_hypotheses_text = _prev_hyp_path.read_text(
+                            encoding="utf-8"
+                        )
+    except (OSError, json.JSONDecodeError):
+        logger.debug("Stage 8: failed to read Stage 7 reuse_meta.json", exc_info=True)
+
+    # Cross-rerun *change* detection, independent of the gate above. Card
+    # overlap says nothing about whether the synthesis *text* changed (e.g. a
+    # hand edit with the card set untouched). Feeding the whole previous
+    # hypotheses.md back as "continuity" also has a failure mode: the roles
+    # treat it as license to refine the existing set rather than notice a new
+    # claim in the synthesis that no hypothesis covers yet. Diffing the
+    # synthesis against the version this stage last ran on, and calling out
+    # exactly what is new, closes that gap.
+    new_synthesis_content: str | None = None
+    try:
+        _prev_synth_dir = latest_own_version_dir(run_dir, int(Stage.SYNTHESIS))
+        if _prev_synth_dir is not None:
+            _prev_synth_path = _prev_synth_dir / "synthesis.md"
+            if _prev_synth_path.is_file():
+                _diff = _diff_synthesis_paragraphs(
+                    _prev_synth_path.read_text(encoding="utf-8"), synthesis
+                )
+                if _diff.strip():
+                    new_synthesis_content = _diff
+    except OSError:
+        logger.debug(
+            "Stage 8: failed to diff synthesis.md against prior version",
+            exc_info=True,
+        )
 
     if llm is not None:
         _pm = prompts or PromptManager()
@@ -266,6 +433,38 @@ def _execute_hypothesis_gen(
                     )
                     hypotheses_md = _default_hypotheses(config.research.topic)
                 else:
+                    # Continuity entries go only into the final synthesize
+                    # call (not the single-model role calls above), and only
+                    # after the all-roles-failed check so a synthetic entry
+                    # cannot mask that case. The tournament and multi-model
+                    # debate paths have no such single hook and do not use
+                    # them.
+                    if previous_hypotheses_text is not None:
+                        perspectives[
+                            "Previous Hypotheses (prior version, for continuity)"
+                        ] = (
+                            previous_hypotheses_text
+                            + "\n\n(Most of the underlying source cards are "
+                            "unchanged since this ran: update/reconcile rather "
+                            "than discard sound prior hypotheses just to produce "
+                            "different wording.)"
+                        )
+                    if new_synthesis_content is not None:
+                        perspectives[
+                            "New or Changed Synthesis Content Since Last Run (must be addressed)"
+                        ] = (
+                            "The passages below are new or substantively revised "
+                            "in the synthesis since hypotheses were last generated "
+                            "from it. For each one, check whether an EXISTING "
+                            "hypothesis already addresses its specific claim, not "
+                            "merely a related topic. If none does, this pass MUST "
+                            "draft a new, separate hypothesis for it, with its own "
+                            "Statement / Rationale / Measurable prediction / "
+                            "Failure condition. Citing this content as supporting "
+                            "color inside an existing hypothesis's rationale does "
+                            "not satisfy this requirement.\n\n"
+                            + new_synthesis_content
+                        )
                     # --- Synthesize into final hypotheses ---
                     hypotheses_md = _synthesize_perspectives(
                         llm, perspectives, "hypothesis_synthesize", _pm
