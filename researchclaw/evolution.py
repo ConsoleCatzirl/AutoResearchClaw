@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -379,6 +380,28 @@ def _time_weight(timestamp_iso: str) -> float:
         return 0.0
 
 
+# Lessons describing an LLM-backend/plumbing failure rather than a
+# research-content issue: an agentic-CLI subprocess error, a session limit or
+# ID collision, or a contamination-detector rejection. None of these are
+# things a model can avoid repeating by writing better research; surfacing
+# them as a prompt lesson only hands the next call vocabulary about its own
+# session/tooling. Worse, it forms a feedback loop: a failure is logged as a
+# lesson for its own stage (stage-match x2.0, error x1.5, most recent), so it
+# dominates that stage's next "Lessons from Prior Runs" block, right before
+# the very call that needs to avoid talking about its own session. Matched on
+# the lesson's description rather than its category, since "experiment" and
+# "pipeline" categories are also used for genuine content lessons.
+_BACKEND_NOISE_RE = re.compile(
+    r"claude_cli|acp\b|--resume|--session-id|session limit|"
+    r"contaminated by an interactive|AUP safeguard",
+    re.IGNORECASE,
+)
+
+
+def _is_backend_noise_lesson(description: str) -> bool:
+    return bool(_BACKEND_NOISE_RE.search(description))
+
+
 # ---------------------------------------------------------------------------
 # Evolution store
 # ---------------------------------------------------------------------------
@@ -432,11 +455,14 @@ class EvolutionStore:
         """Return the most relevant lessons for a stage, weighted by recency.
 
         Includes lessons that directly match the stage, plus high-severity
-        lessons from related stages.
+        lessons from related stages. LLM-backend/infrastructure failures
+        (see ``_is_backend_noise_lesson``) are excluded.
         """
         all_lessons = self.load_all()
         scored: list[tuple[float, LessonEntry]] = []
         for lesson in all_lessons:
+            if _is_backend_noise_lesson(lesson.description):
+                continue
             weight = _time_weight(lesson.timestamp)
             if weight <= 0.0:
                 continue

@@ -333,3 +333,30 @@ class TestPromptManagerEvolutionOverlay:
             quality_threshold="8.0",
         )
         assert sp1.user == sp2.user
+
+
+class TestBackendNoiseExcluded:
+    def _now(self) -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    def test_backend_failures_do_not_become_prompt_lessons(self, tmp_path: Path) -> None:
+        store = EvolutionStore(tmp_path)
+        store.append_many([
+            LessonEntry("research_decision", 15, "pipeline", "error",
+                        "claude_cli response contaminated by an interactive marker", self._now()),
+            LessonEntry("research_decision", 15, "pipeline", "error",
+                        "claude_cli failed (--resume, exit 1): session limit reached", self._now()),
+            LessonEntry("research_decision", 15, "experiment", "warning",
+                        "Hypothesis cited no evidence for the second claim", self._now()),
+        ])
+        got = store.query_for_stage("research_decision")
+        assert [l.description for l in got] == [
+            "Hypothesis cited no evidence for the second claim"
+        ]
+
+    def test_noise_filter_matches_plumbing_terms_only(self) -> None:
+        from researchclaw.evolution import _is_backend_noise_lesson
+
+        assert _is_backend_noise_lesson("acp agent crashed")
+        assert _is_backend_noise_lesson("AUP safeguard blocked the request")
+        assert not _is_backend_noise_lesson("The accuracy metric was never reported")
