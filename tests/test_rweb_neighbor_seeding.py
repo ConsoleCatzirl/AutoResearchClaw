@@ -199,7 +199,9 @@ def _collect(tmp_path: Path, cfg: RCConfig) -> list[dict[str, Any]]:
         return_value=[],
     ):
         _execute_literature_collect(stage_dir, run_dir, cfg, AdapterBundle(), llm=None)
-    text = (stage_dir / "candidates.jsonl").read_text(encoding="utf-8")
+    # A total failure writes no candidates.jsonl (the stage fails instead).
+    cand = stage_dir / "candidates.jsonl"
+    text = cand.read_text(encoding="utf-8") if cand.exists() else ""
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 

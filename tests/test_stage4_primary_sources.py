@@ -57,7 +57,9 @@ def _run(tmp_path: Path, year_min: Any) -> tuple[list[dict[str, Any]], list[Any]
         "researchclaw.literature.search.search_papers_multi_query", return_value=[],
     ):
         _execute_literature_collect(stage_dir, run_dir, _config(tmp_path), AdapterBundle(), llm=None)
-    text = (stage_dir / "candidates.jsonl").read_text(encoding="utf-8")
+    # A total failure writes no candidates.jsonl (the stage fails instead).
+    cand = stage_dir / "candidates.jsonl"
+    text = cand.read_text(encoding="utf-8") if cand.exists() else ""
     return [json.loads(line) for line in text.splitlines() if line.strip()], mock_primary.call_args_list
 
 

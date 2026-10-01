@@ -2471,6 +2471,28 @@ Generated: {_utcnow_iso()}
 """
     (stage_dir / "paper_draft.md").write_text(draft, encoding="utf-8")
 
+    # Fail fast on unrecovered per-part LLM failures: _write_paper_sections
+    # substitutes a "[PLACEHOLDER -- LLM call failed]" block per part when a
+    # call fails even after its own retry. check_strict_quality() already
+    # knows those markers, but nothing used it as a gate, so a draft built
+    # from failed-call placeholders could still reach DONE and flow on to
+    # review/export.
+    from researchclaw.quality import check_strict_quality
+
+    _quality_ok, _quality_msg = check_strict_quality(draft)
+    if not _quality_ok:
+        logger.error(
+            "Stage 17: %s -- failing the stage instead of proceeding on "
+            "placeholder content", _quality_msg,
+        )
+        return StageResult(
+            stage=Stage.PAPER_DRAFT,
+            status=StageStatus.FAILED,
+            artifacts=("paper_draft.md",),
+            error=_quality_msg,
+            evidence_refs=("stage-17/paper_draft.md",),
+        )
+
     # Validate draft quality (section balance + bullet density)
     _validate_draft_quality(draft, stage_dir=stage_dir)
 
@@ -2495,7 +2517,13 @@ Generated: {_utcnow_iso()}
                         )}],
                         max_tokens=8192,
                     )
-                    draft_path.write_text(resp.content, encoding="utf-8")
+                    if resp.content.strip():
+                        draft_path.write_text(resp.content, encoding="utf-8")
+                    else:
+                        logger.warning(
+                            "Stage 17: HITL guidance call returned empty content -- "
+                            "keeping the existing draft rather than overwriting it"
+                        )
         except Exception:
             logger.debug("HITL guidance application to draft failed (non-blocking)")
 

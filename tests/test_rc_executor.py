@@ -2362,7 +2362,7 @@ class TestLiteratureCollectConfiguration:
             for row in self._read_candidates(stage_dir)
         )
 
-    def test_api_failure_logs_and_uses_placeholder_fallback(
+    def test_api_failure_logs_and_fails_stage_instead_of_fabricating(
         self,
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
@@ -2402,18 +2402,20 @@ class TestLiteratureCollectConfiguration:
             llm=None,
         )
 
-        assert result.status == StageStatus.DONE
+        # With every acquisition path exhausted the stage fails loudly rather
+        # than inventing "[Placeholder]" papers that Stage 5 could not tell
+        # apart from real ones.
+        assert result.status == StageStatus.FAILED
+        assert "zero candidates" in (result.error or "")
         assert "falling back to LLM" in caplog.text
         assert "simulated literature backend outage" in caplog.text
-        candidates = self._read_candidates(stage_dir)
-        assert len(candidates) == 20
-        assert all(row.get("is_placeholder") for row in candidates)
+        assert not (stage_dir / "candidates.jsonl").exists()
         assert not (stage_dir / "references.bib").exists()
         search_meta = json.loads(
             (stage_dir / "search_meta.json").read_text(encoding="utf-8")
         )
         assert search_meta["real_search"] is False
-        assert search_meta["bibtex_entries"] == 0
+        assert search_meta["total_candidates"] == 0
 
 
 # R4-1: Experiment Budget Guard Tests

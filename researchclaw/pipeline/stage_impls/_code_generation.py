@@ -1265,6 +1265,7 @@ def _execute_code_generation(
     # concluded code was incomplete. Fix: build a structured summary that
     # includes file inventory + full main.py + per-file function/class headers.
     alignment_ok = True
+    alignment_checked = False
     alignment_note = ""
     if llm is not None:
         # Build structured code summary for alignment check
@@ -1360,6 +1361,7 @@ def _execute_code_generation(
                 max_tokens=1024,
             )
             align_data = _safe_json_loads(align_resp.content, {})
+            alignment_checked = isinstance(align_data, dict) and bool(align_data)
             if isinstance(align_data, dict) and not align_data.get("aligned", True):
                 alignment_ok = False
                 alignment_note = align_data.get("reason", "Misaligned")
@@ -1537,7 +1539,12 @@ def _execute_code_generation(
     # --- Write spec ---
     file_list = ", ".join(f"`{f}`" for f in sorted(files.keys()))
     main_validation = validate_code(files.get("main.py", ""))
-    _align_status = "ALIGNED" if alignment_ok else f"MISALIGNED: {alignment_note}"
+    _align_status = (
+        f"MISALIGNED: {alignment_note}" if not alignment_ok
+        else "ALIGNED" if alignment_checked
+        else "NOT VERIFIED -- alignment check failed or returned no usable "
+             "response; proceeding unverified rather than falsely claiming ALIGNED"
+    )
     spec = f"""# Experiment Specification
 
 ## Topic

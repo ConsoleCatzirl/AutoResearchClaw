@@ -209,7 +209,13 @@ def _execute_hypothesis_gen(
                     )}],
                     max_tokens=4096,
                 )
-                hypotheses_md = resp.content
+                if resp.content.strip():
+                    hypotheses_md = resp.content
+                else:
+                    logger.warning(
+                        "Stage 8: HITL guidance call returned empty content -- "
+                        "keeping the existing hypotheses rather than overwriting them"
+                    )
         except Exception:
             logger.debug("HITL guidance application failed (non-blocking)")
 

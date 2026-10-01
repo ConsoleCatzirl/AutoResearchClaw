@@ -1109,25 +1109,47 @@ def _execute_literature_collect(
                 exc_info=True,
             )
 
-    # --- Ultimate fallback: placeholder data ---
-    # BUG-L2: Do NOT overwrite real_search_succeeded here — it was already
-    # set correctly in the search block above. Overwriting would mislabel
-    # LLM-hallucinated or seminal papers as "real search" results.
+    # --- Total failure: fail the stage, don't fabricate candidates ---
+    # This used to fall back to fabricated "[Placeholder] Study N on {topic}"
+    # entries with a fake example.org URL. Stage 5 (LITERATURE_SCREEN) has no
+    # knowledge of the placeholder flag and would screen them exactly like
+    # real papers, risking a knowledge card (Stage 6) and eventually a
+    # citation for a paper that does not exist. By this point real search,
+    # primary-source acquisition, the LLM-candidates fallback and web-search
+    # augmentation have all been tried and produced nothing: that is a
+    # genuine total failure to surface, not to paper over.
     if not candidates:
-        logger.warning("Stage 4: All literature searches failed — using placeholder papers")
-        candidates = [
-            {
-                "id": f"candidate-{idx + 1}",
-                "title": f"[Placeholder] Study {idx + 1} on {topic}",
-                "source": "arxiv" if idx % 2 == 0 else "semantic_scholar",
-                "url": f"https://example.org/{_safe_filename(topic.lower())}/{idx + 1}",
-                "year": 2024,
-                "abstract": f"This candidate investigates {topic} and reports preliminary findings.",
-                "collected_at": _utcnow_iso(),
-                "is_placeholder": True,
-            }
-            for idx in range(max(20, config.research.daily_paper_count or 20))
-        ]
+        logger.error(
+            "Stage 4: All literature-acquisition paths failed (real search, "
+            "primary-source acquisition, LLM-candidates fallback, web-search "
+            "augmentation) — failing the stage instead of fabricating "
+            "placeholder papers."
+        )
+        (stage_dir / "search_meta.json").write_text(
+            json.dumps(
+                {
+                    "real_search": real_search_succeeded,
+                    "queries_used": queries,
+                    "year_min": year_min,
+                    "total_candidates": 0,
+                    "ts": _utcnow_iso(),
+                    "note": "All acquisition paths failed; no candidates produced.",
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return StageResult(
+            stage=Stage.LITERATURE_COLLECT,
+            status=StageStatus.FAILED,
+            artifacts=("search_meta.json",),
+            error=(
+                "All literature-acquisition paths failed (real search, "
+                "primary-source acquisition, LLM-candidates fallback, "
+                "web-search augmentation) — zero candidates found."
+            ),
+            evidence_refs=("stage-04/search_meta.json",),
+        )
 
     # Write candidates
     out = stage_dir / "candidates.jsonl"

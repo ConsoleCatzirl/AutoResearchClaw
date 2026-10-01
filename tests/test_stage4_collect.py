@@ -177,11 +177,10 @@ def _run_collect(tmp_path: Path, cfg: Any, *, plan: str | None, year_min: int, p
         return_value=[],
     ):
         _execute_literature_collect(stage_dir, run_dir, cfg, AdapterBundle(), llm=None)
-    rows = [
-        json.loads(line)
-        for line in (stage_dir / "candidates.jsonl").read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    # A total failure writes no candidates.jsonl (the stage fails instead).
+    cand = stage_dir / "candidates.jsonl"
+    text = cand.read_text(encoding="utf-8") if cand.exists() else ""
+    rows = [json.loads(line) for line in text.splitlines() if line.strip()]
     return rows, mock_search
 
 
