@@ -204,7 +204,15 @@ _DEFAULT_STAGES: dict[str, dict[str, Any]] = {
     # ── Phase B: Literature Discovery ────────────────────────────────────
     "search_strategy": {
         "system": (
-            "You design literature retrieval strategies and source verification plans."
+            "You design literature retrieval strategies and source verification "
+            "plans. You aim for COMPREHENSIVE coverage: the search must produce "
+            "100-500 candidate papers from the APIs (OpenAlex / CrossRef / S2 / "
+            "arXiv), which the screener (stage 5) will narrow to a shortlist of "
+            "30-60 papers worth citing in the final research paper. \"30-60\" "
+            "refers to the screened shortlist target, NOT the sources list you "
+            "return — your sources list is a curated verification block (8-20 "
+            "entries) that names canonical reference works the screener should "
+            "not miss."
         ),
         "user": (
             "Create a merged search strategy package.\n"
@@ -298,6 +306,12 @@ _DEFAULT_STAGES: dict[str, dict[str, Any]] = {
             "match the topic (relevance_score >= 0.7).\n"
             "6. QUALITY FLOOR: Reject papers with no abstract, no venue, and "
             "no citation count (likely not real papers).\n"
+            "7. SHORTLIST SIZE: Target 30-60 papers. The paper-writing stage "
+            "expects 25-40 unique citations in the body; below 25 the "
+            "downstream stages either undercite, hallucinate citation keys, "
+            "or compress the argument. Aim for 40-60 when the candidate pool "
+            "is rich. Do NOT inflate with marginal papers to hit the target — "
+            "the relevance threshold wins over the count target.\n"
             "Candidates JSONL:\n{candidates_text}"
         ),
         "json_mode": True,

@@ -69,7 +69,7 @@ class TestLiteratureScreenBackfillFraction:
         get overlap>=2 — both share nothing with the LLM's own accepted
         shortlist so they're all backfill candidates."""
         from researchclaw.adapters import AdapterBundle
-        cfg = _make_minimal_config(tmp_path)  # target=15, so small n's are easy to test
+        cfg = _make_minimal_config(tmp_path)  # target=25, so small n's are easy to test
         run_dir = tmp_path / "run"
         s4 = run_dir / "stage-04"
         s4.mkdir(parents=True)
@@ -122,8 +122,8 @@ class TestLiteratureScreenBackfillFraction:
         from researchclaw.pipeline.stage_impls._literature import (
             _execute_literature_screen,
         )
-        # Only 2 strong (relevant) candidates available, target=15,
-        # max_backfill_fraction=0.4 -> cap = round(15*0.4) = 6. With only 2
+        # Only 2 strong (relevant) candidates available, target=25,
+        # max_backfill_fraction=0.4 -> cap = round(25*0.4) = 10. With only 2
         # eligible, backfill maxes at 2 (below both the cap and the target),
         # so the shortlist should end up below target and flagged honestly.
         cfg, run_dir, stage_dir, adapters = self._setup(
@@ -147,7 +147,7 @@ class TestLiteratureScreenBackfillFraction:
             _execute_literature_screen,
         )
         # Plenty of strong candidates available (30) but the fraction cap
-        # (round(15*0.4)=6) must still bound backfill, even though enough
+        # (round(25*0.4)=10) must still bound backfill, even though enough
         # relevant candidates exist to fill the full target.
         cfg, run_dir, stage_dir, adapters = self._setup(
             tmp_path, n_weak=0, n_strong=30,
@@ -160,7 +160,7 @@ class TestLiteratureScreenBackfillFraction:
             _execute_literature_screen(stage_dir, run_dir, cfg, adapters, llm=llm)
 
         meta = json.loads((stage_dir / "screen_meta.json").read_text(encoding="utf-8"))
-        assert meta["backfilled_count"] <= 6
+        assert meta["backfilled_count"] <= 10
         assert meta["shortlist_below_target"] is True
 
 
@@ -199,7 +199,7 @@ class TestLiteratureScreenWiden:
         s4 = run_dir / "stage-04"
         s4.mkdir()
         # Only 3 candidates total -> strict screen can accept at most 3,
-        # well under target=15, so the widen pass must trigger.
+        # well under target=25, so the widen pass must trigger.
         rows = [
             {"title": f"Sparse Paper {i}", "abstract": "test topic stage 5", "year": 2020}
             for i in range(3)
@@ -254,10 +254,10 @@ class TestLiteratureScreenWiden:
             _execute_literature_screen,
         )
         cfg, run_dir, stage_dir, adapters, _rows = self._setup(tmp_path)
-        # Strict screen accepts 15 (== target) -> no widen needed.
+        # Strict screen accepts 25 (== target) -> no widen needed.
         full_rows = [
             {"title": f"Full Paper {i}", "abstract": "test topic stage 5", "year": 2020}
-            for i in range(15)
+            for i in range(25)
         ]
         llm = _FakeLLMClient(json.dumps({"shortlist": full_rows}))
 

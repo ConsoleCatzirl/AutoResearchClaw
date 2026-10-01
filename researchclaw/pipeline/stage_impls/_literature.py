@@ -1725,7 +1725,9 @@ def _execute_literature_screen(
     # floor only kicks in if the model rejected aggressively or the
     # candidate pool was too thin. Supplemental rows are relevance-ranked
     # (see the backfill block below), so the quality dilution is bounded.
-    _MIN_SHORTLIST = 15
+    # 25 so that even a backfilled shortlist meets stage 17's "cite 25-40
+    # unique references" expectation.
+    _MIN_SHORTLIST = 25
     if model_rejected_all and not _prev_shortlist_by_key:
         # Strict screen returned an empty shortlist — do not backfill with
         # rejected papers. Pause the pipeline so the user can decide whether
