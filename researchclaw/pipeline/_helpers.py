@@ -914,6 +914,82 @@ def _parse_metrics_from_stdout(stdout: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+# Degenerate-response detection for agentic CLI backends (see
+# llm/claude_cli_client.py), which can answer a writing task by *narrating*
+# that it completed it instead of returning the content, e.g. an entire
+# response of "`stage-14/analysis.md` is written -- a section per claim...".
+# Without a check that response sails through to StageStatus.DONE, because
+# nothing validates it before it is written to disk.
+#
+# Matched only against the start of the response and gated on total length:
+# a genuine multi-section deliverable that happens to *open* with reflexive
+# language ("This analysis is written to demonstrate...") before pages of
+# real content is not this failure shape -- the failure IS the entire
+# response, not an opening line.
+_TASK_NARRATION_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:[`\"']?[\w./\\-]+\.\w{1,5}[`\"']?\s+)?"
+    r"(?:is|are|has been|have been|was|were)\s+(?:now\s+)?"
+    r"(?:written|created|generated|saved|produced|drafted|complete[d]?|done)\b"
+    r"|"
+    r"I(?:'ve|\s+have)\s+(?:now\s+)?"
+    r"(?:written|created|generated|saved|produced|drafted|completed)\b"
+    r")",
+    re.IGNORECASE,
+)
+_NARRATION_LENGTH_CEILING = 600
+
+# A second degenerate shape from the same root cause: rather than narrating a
+# task as done, the model emits a fabricated tool-call block and stops, e.g.
+# "**Tool: bash**\n\nInput:\n```json\n{...}" -- even though no tool is wired
+# up to receive it. Not anchored to the start (there is often a lead-in
+# sentence) or length-capped: the tool-call boilerplate itself is specific
+# enough not to appear in legitimate prose/code/JSON task output.
+_TOOL_CALL_ATTEMPT_RE = re.compile(
+    r"(?:\*\*)?Tool:\s*\w+(?:\*\*)?\s*\n+\s*Input:",
+    re.IGNORECASE,
+)
+
+
+class DegenerateResponseError(RuntimeError):
+    """The LLM returned a response that is empty, narrates a task instead of
+    doing it, or carries an agentic-persona marker (see
+    ``_degenerate_response_reason``)."""
+
+
+def _degenerate_response_reason(content: str, *, agentic: bool = True) -> str | None:
+    """None if *content* looks like real content; else a short reason it
+    doesn't (empty, narrating task completion instead of containing the
+    task's output, attempting a tool call that was never wired up, or
+    carrying an interactive-output-style / agentic-persona marker, see
+    ``detect_output_style_contamination``).
+
+    Only meaningful for free-text (non-``json_mode``) calls: a JSON response
+    never matches these patterns, and a parsed-JSON caller has its own
+    schema validation downstream.
+
+    An empty response is degenerate for any provider. The narration,
+    tool-call and persona checks target a coding agent answering as a
+    chat assistant, so they only run when *agentic* is true; a plain
+    completion API's text is never second-guessed by them.
+    """
+    stripped = content.strip()
+    if not stripped:
+        return "empty response"
+    if not agentic:
+        return None
+    if len(stripped) <= _NARRATION_LENGTH_CEILING and _TASK_NARRATION_RE.match(stripped):
+        return "reads as narration of a completed task rather than the task's content"
+    if _TOOL_CALL_ATTEMPT_RE.search(stripped):
+        return "reads as an attempted tool invocation rather than the task's content"
+    from researchclaw.utils.thinking_tags import detect_output_style_contamination
+
+    _marker = detect_output_style_contamination(stripped)
+    if _marker:
+        return f"contains an interactive-output-style marker ({_marker})"
+    return None
+
+
 def _chat_with_prompt(
     llm: LLMClient,
     system: str,
@@ -924,13 +1000,16 @@ def _chat_with_prompt(
     retries: int = 0,
     strip_thinking: bool = True,
 ) -> Any:
-    """Send a chat request with optional retry on timeout/transient errors.
+    """Send a chat request with optional retry on timeout/transient errors
+    or a degenerate (empty/narration-shaped) response.
 
     Parameters
     ----------
     retries:
         Number of extra attempts after the first failure (0 = no retry).
-        Uses exponential backoff: 2s, 4s, 8s, ...
+        Uses exponential backoff: 2s, 4s, 8s, ... Applies equally to a
+        raised exception and to a response ``_degenerate_response_reason``
+        flags: both are treated as the same kind of failed attempt.
     strip_thinking:
         If True (default for pipeline usage), strip ``<think>`` tags from
         the LLM response.  This prevents chain-of-thought leakage from
@@ -944,12 +1023,22 @@ def _chat_with_prompt(
     for attempt in range(1 + retries):
         try:
             if _effective_json_mode and max_tokens is not None:
-                return llm.chat(messages, system=system, json_mode=True, max_tokens=max_tokens, strip_thinking=strip_thinking)
-            if _effective_json_mode:
-                return llm.chat(messages, system=system, json_mode=True, strip_thinking=strip_thinking)
-            if max_tokens is not None:
-                return llm.chat(messages, system=system, max_tokens=max_tokens, strip_thinking=strip_thinking)
-            return llm.chat(messages, system=system, strip_thinking=strip_thinking)
+                resp = llm.chat(messages, system=system, json_mode=True, max_tokens=max_tokens, strip_thinking=strip_thinking)
+            elif _effective_json_mode:
+                resp = llm.chat(messages, system=system, json_mode=True, strip_thinking=strip_thinking)
+            elif max_tokens is not None:
+                resp = llm.chat(messages, system=system, max_tokens=max_tokens, strip_thinking=strip_thinking)
+            else:
+                resp = llm.chat(messages, system=system, strip_thinking=strip_thinking)
+            if not _effective_json_mode:
+                _bad = _degenerate_response_reason(
+                    resp.content, agentic=bool(getattr(llm, "agentic", False))
+                )
+                if _bad:
+                    raise DegenerateResponseError(
+                        f"LLM response looks degenerate ({_bad}): {resp.content[:200]!r}"
+                    )
+            return resp
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
             # Auto-disable json_mode on HTTP 400 — likely provider incompatibility

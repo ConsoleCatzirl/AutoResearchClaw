@@ -13,6 +13,7 @@ from researchclaw.hardware import detect_hardware, ensure_torch_available
 from researchclaw.llm.client import LLMClient
 from researchclaw.pipeline._domain import _detect_domain
 from researchclaw.pipeline._helpers import (
+    _chat_with_prompt,
     StageResult,
     _get_evolution_overlay,
     _read_prior_artifact,
@@ -63,6 +64,25 @@ def _rweb_context_block(paper_id: str, attrs: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_GOAL_REQUIRED_SECTIONS = (
+    "topic", "novel angle", "scope", "smart goal", "constraints", "success criteria",
+)
+
+
+def _goal_md_missing_required_sections(goal_md: str) -> bool:
+    """True if *goal_md* names fewer than 5 of the 6 sections topic_init's
+    prompt requires.
+
+    ``_degenerate_response_reason``'s narration check is length-capped so it
+    does not flag a harmless wrapper line ahead of otherwise-complete content.
+    A narrated goal ("Done, I've created a rigorous SMART goal...") can be
+    long while containing none of the document itself, so length is the wrong
+    signal here; completeness of the required structure is the right one.
+    """
+    lowered = goal_md.lower()
+    return sum(1 for sec in _GOAL_REQUIRED_SECTIONS if sec in lowered) < 5
+
+
 def _execute_topic_init(
     stage_dir: Path,
     run_dir: Path,
@@ -87,11 +107,32 @@ def _execute_topic_init(
             project_name=config.project.name,
             quality_threshold=config.research.quality_threshold,
         )
-        resp = llm.chat(
-            [{"role": "user", "content": sp.user}],
-            system=sp.system,
-        )
+        resp = _chat_with_prompt(llm, sp.system, sp.user, retries=1)
         goal_md = resp.content
+        if _goal_md_missing_required_sections(goal_md):
+            logger.warning(
+                "topic_init response names fewer than 5 of the 6 required "
+                "goal.md sections: it looks like a narrated summary ('Done, "
+                "I've created...') rather than the goal document itself; "
+                "retrying once with an explicit corrective instruction."
+            )
+            _corrective_user = (
+                sp.user
+                + "\n\nIMPORTANT: Your response must BE the goal document, "
+                "not a narration or summary of it. Respond with only the "
+                "markdown document itself, starting directly with its "
+                "required sections (Topic, Novel Angle, Scope, SMART Goal, "
+                "Constraints, Success Criteria, Generated) -- no preamble "
+                "like 'Done' or 'I've created...', no bullet-point summary "
+                "of what the sections contain."
+            )
+            resp = _chat_with_prompt(llm, sp.system, _corrective_user, retries=1)
+            if _goal_md_missing_required_sections(resp.content):
+                logger.warning(
+                    "topic_init retry still missing required sections; "
+                    "keeping it anyway (best available)."
+                )
+            goal_md = resp.content
         # Prepend a disclaimer so downstream stages treat any benchmark/SOTA
         # figures in this file as provisional estimates, not verified facts.
         # Actual citation and SOTA verification happens in later stages.

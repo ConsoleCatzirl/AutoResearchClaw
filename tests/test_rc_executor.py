@@ -302,7 +302,10 @@ def test_execute_stage_creates_stage_dir_writes_artifacts_and_meta(
     rc_config: RCConfig,
     adapters: AdapterBundle,
 ) -> None:
-    fake_llm = FakeLLMClientWithConfig("# Goal\n\nMocked goal body")
+    fake_llm = FakeLLMClientWithConfig(
+        "# Goal\n\n## Topic\nT\n\n## Novel Angle\nN\n\n## Scope\nS\n\n"
+        "## SMART Goal\nG\n\n## Constraints\nC\n\n## Success Criteria\nSC\n"
+    )
     monkeypatch.setattr(
         "researchclaw.pipeline.executor.LLMClient.from_rc_config",
         lambda _config: fake_llm,

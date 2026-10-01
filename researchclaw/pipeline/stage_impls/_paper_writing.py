@@ -16,6 +16,7 @@ from researchclaw.config import RCConfig
 from researchclaw.llm.client import LLMClient
 from researchclaw.pipeline._domain import _detect_domain, _is_ml_domain
 from researchclaw.pipeline._helpers import (
+    DegenerateResponseError,
     StageResult,
     _build_context_preamble,
     _chat_with_prompt,
@@ -114,25 +115,37 @@ def _execute_paper_outline(
             academic_style_guide=_asg,
             venue_guidance=_outline_venue_guidance,
         )
-        resp = _chat_with_prompt(
-            llm,
-            sp.system,
-            sp.user,
-            json_mode=sp.json_mode,
-            max_tokens=sp.max_tokens,
-        )
-        outline = resp.content
-        # Reasoning models may consume all tokens on CoT — retry with more
-        if not outline.strip() and sp.max_tokens:
-            logger.warning("Empty outline from LLM — retrying with 2x tokens")
+        # _chat_with_prompt raises DegenerateResponseError for an empty /
+        # narrated / persona-leaked response; treat that like an empty
+        # outline so the 2x-token retry and the default-outline fallback below
+        # still apply. Genuine API errors still propagate and fail the stage.
+        try:
             resp = _chat_with_prompt(
                 llm,
                 sp.system,
                 sp.user,
                 json_mode=sp.json_mode,
-                max_tokens=sp.max_tokens * 2,
+                max_tokens=sp.max_tokens,
             )
             outline = resp.content
+        except DegenerateResponseError:
+            logger.warning("Outline LLM response looked degenerate")
+            outline = ""
+        # Reasoning models may consume all tokens on CoT — retry with more
+        if not outline.strip() and sp.max_tokens:
+            logger.warning("Empty outline from LLM — retrying with 2x tokens")
+            try:
+                resp = _chat_with_prompt(
+                    llm,
+                    sp.system,
+                    sp.user,
+                    json_mode=sp.json_mode,
+                    max_tokens=sp.max_tokens * 2,
+                )
+                outline = resp.content
+            except DegenerateResponseError:
+                logger.warning("Outline retry also looked degenerate")
+                outline = ""
         if not outline.strip():
             logger.warning("LLM returned empty outline — using default")
             outline = _default_paper_outline(config.research.topic)
