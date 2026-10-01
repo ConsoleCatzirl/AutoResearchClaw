@@ -5,8 +5,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from researchclaw.config import RCConfig
     from researchclaw.llm.acp_client import ACPClient
+    from researchclaw.llm.claude_cli_client import ClaudeCliClient
     from researchclaw.llm.client import LLMClient
 
 # Provider presets for common LLM services
@@ -57,10 +60,21 @@ PROVIDER_PRESETS = {
 }
 
 
-def create_llm_client(config: RCConfig) -> LLMClient | ACPClient:
+def create_llm_client(
+    config: RCConfig, *, run_dir: Path | None = None, session_scope: str = ""
+) -> LLMClient | ACPClient | ClaudeCliClient:
     """Factory: return the right LLM client based on ``config.llm.provider``.
 
+    ``run_dir``, when supplied, scopes the ``claude_cli`` provider's
+    subprocess ``cwd`` to that run's directory (see ``ClaudeCliConfig.cwd``).
+    ``session_scope`` (typically the active ``Stage``'s ``.name``) narrows the
+    ``claude_cli`` provider's persistent ``--resume`` conversation from one
+    session per config to one per scope value. Both are ignored by the other
+    providers.
+
     - ``"acp"`` → :class:`ACPClient` (spawns an ACP-compatible agent)
+    - ``"claude_cli"`` → :class:`ClaudeCliClient` (drives ``claude -p``;
+      auth uses whatever Claude Code is logged into, no API key)
     - providers with an ``"anthropic"`` adapter → :class:`LLMClient` with
       Anthropic Messages API support
     - ``"openrouter"`` → :class:`LLMClient` with OpenRouter base URL
@@ -79,6 +93,10 @@ def create_llm_client(config: RCConfig) -> LLMClient | ACPClient:
         from researchclaw.llm.acp_client import ACPClient as _ACP
         return _ACP.from_rc_config(config)
 
+    if config.llm.provider == "claude_cli":
+        from researchclaw.llm.claude_cli_client import ClaudeCliClient as _Cli
+        return _Cli.from_rc_config(config, run_dir=run_dir, session_scope=session_scope)
+
     from researchclaw.llm.client import LLMClient as _LLM
 
     # Use from_rc_config to properly initialize adapters (e.g., Anthropic)
@@ -89,10 +107,10 @@ def build_reviewer_llm(config: RCConfig):
     """Build an independent reviewer/judge LLM client (P0-3) or None.
 
     Returns None when ``llm.reviewer_model`` is empty so callers fall back to
-    the generator client (backward-compatible). ACP-provider runs do not get a
+    the generator client (backward-compatible). ACP and claude_cli runs do not get a
     separate reviewer (None) — reviewing reuses the generator agent.
     """
-    if getattr(config.llm, "provider", "") == "acp":
+    if getattr(config.llm, "provider", "") in ("acp", "claude_cli"):
         return None
     from researchclaw.llm.client import LLMClient as _LLM
 
@@ -109,11 +127,11 @@ def build_panel_llms(config: RCConfig) -> list:
     ``primary_model`` + ``reviewer_model`` (if set) + ``fallback_models`` —
     deduplicated by model name, each cloned into its own single-model client
     (no fallback chain) so each debate role can be bound to a distinct model.
-    Returns [] for ACP runs, when debate is disabled, or on any error.
+    Returns [] for ACP/claude_cli runs, when debate is disabled, or on any error.
     """
     import dataclasses
 
-    if getattr(config.llm, "provider", "") == "acp":
+    if getattr(config.llm, "provider", "") in ("acp", "claude_cli"):
         return []
     if not getattr(config.llm, "debate_enabled", False):
         return []

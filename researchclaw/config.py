@@ -193,6 +193,56 @@ class AcpConfig:
 
 
 @dataclass(frozen=True)
+class ClaudeCliConfig:
+    """Settings for the ``claude_cli`` LLM provider.
+
+    Each LLM call shells out to ``claude -p`` with ``--model`` and
+    ``--resume {session_uuid}`` so model selection and a persistent
+    conversation both work without an API key (auth is whatever Claude Code
+    is logged into).
+
+    ``session_id`` is a human-friendly slug; the client derives a
+    deterministic UUIDv5 from it so the same config resumes the same
+    conversation across pipeline runs.
+
+    ``auto_compact_granularity`` (default ``"stage"``):
+      - ``"stage"`` -- send ``/compact`` right after every successful stage,
+        while that stage's own session is fresh; a stage that is re-run
+        later resumes an already-compacted conversation
+      - ``"phase"`` -- send ``/compact`` only at phase boundaries (last
+        stage of each phase in PHASE_MAP)
+      - ``"none"`` -- never auto-compact
+
+    ``cwd``: working directory for the ``claude -p`` subprocess. Empty
+    (default) scopes it automatically to the active stage's ``run_dir`` when
+    the pipeline supplies one, which keeps relative-path writes the agent
+    makes on its own initiative contained to that run's directory instead of
+    the orchestrator's cwd. Set explicitly to override.
+
+    ``output_style`` is passed via ``--settings {"outputStyle": ...}``, which
+    takes precedence over any project/local ``.claude/settings*.json``.
+    Defaults to "default"; never use "Learning" or "Explanatory", which
+    inject "Insight" callouts meant for interactive sessions into every
+    response and corrupt pipeline artifacts.
+    """
+
+    binary: str = "claude"
+    session_id: str = "researchclaw"
+    extra_args: tuple[str, ...] = ()
+    allowed_tools: str = ""
+    timeout_sec: int = 1800
+    max_budget_usd: float = 0.0
+    output_format: str = "text"
+    auto_compact_granularity: str = "stage"
+    cwd: str = ""
+    output_style: str = "default"
+    # When a "claude-fable*" model is blocked by usage-policy safeguards (a
+    # false positive on dense academic prompts), retry once with this model.
+    # Empty disables the retry.
+    safeguard_fallback_model: str = "claude-opus-5-5"
+
+
+@dataclass(frozen=True)
 class LlmConfig:
     provider: str
     base_url: str = ""
@@ -229,6 +279,7 @@ class LlmConfig:
     tournament_enabled: bool = False
     tournament_candidates: int = 3
     acp: AcpConfig = field(default_factory=AcpConfig)
+    claude_cli: ClaudeCliConfig = field(default_factory=ClaudeCliConfig)
 
 
 @dataclass(frozen=True)
@@ -1256,10 +1307,10 @@ def validate_config(
 
     llm_provider = _get_by_path(data, "llm.provider")
     for key in REQUIRED_FIELDS:
-        # ACP and Ollama don't need api_key_env (local/keyless providers)
-        if llm_provider in ("acp", "ollama") and key == "llm.api_key_env":
+        # ACP, Ollama and claude_cli don't need api_key_env (local/keyless)
+        if llm_provider in ("acp", "ollama", "claude_cli") and key == "llm.api_key_env":
             continue
-        if llm_provider == "acp" and key == "llm.base_url":
+        if llm_provider in ("acp", "claude_cli") and key == "llm.base_url":
             continue
         value = _get_by_path(data, key)
         if _is_blank(value):
@@ -1356,6 +1407,7 @@ def validate_config(
 
 def _parse_llm_config(data: dict[str, Any]) -> LlmConfig:
     acp_data = data.get("acp") or {}
+    cli_data = data.get("claude_cli") or {}
     return LlmConfig(
         provider=data.get("provider", "openai-compatible"),
         base_url=data.get("base_url", ""),
@@ -1383,6 +1435,23 @@ def _parse_llm_config(data: dict[str, Any]) -> LlmConfig:
             session_name=acp_data.get("session_name", "researchclaw"),
             timeout_sec=int(acp_data.get("timeout_sec", 1800)),
             max_turns=_safe_int(acp_data.get("max_turns"), 1),
+        ),
+        claude_cli=ClaudeCliConfig(
+            binary=str(cli_data.get("binary", "claude")),
+            session_id=str(cli_data.get("session_id", "researchclaw")),
+            extra_args=tuple(cli_data.get("extra_args") or ()),
+            allowed_tools=str(cli_data.get("allowed_tools", "")),
+            timeout_sec=int(cli_data.get("timeout_sec", 1800)),
+            max_budget_usd=float(cli_data.get("max_budget_usd") or 0.0),
+            output_format=str(cli_data.get("output_format", "text")),
+            auto_compact_granularity=str(
+                cli_data.get("auto_compact_granularity", "stage")
+            ).lower(),
+            cwd=str(cli_data.get("cwd", "")),
+            output_style=str(cli_data.get("output_style", "default")),
+            safeguard_fallback_model=str(
+                cli_data.get("safeguard_fallback_model", "claude-opus-5-5") or ""
+            ),
         ),
     )
 

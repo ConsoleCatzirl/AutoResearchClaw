@@ -182,6 +182,22 @@ PHASE_MAP: dict[str, tuple[Stage, ...]] = {
 }
 
 
+def phase_for_stage(stage: Stage) -> str | None:
+    """Return the phase label containing *stage*, or None if unmapped."""
+    for label, stages in PHASE_MAP.items():
+        if stage in stages:
+            return label
+    return None
+
+
+def is_phase_boundary(stage: Stage) -> bool:
+    """True if *stage* is the last stage of its phase."""
+    phase = phase_for_stage(stage)
+    if phase is None:
+        return False
+    return PHASE_MAP[phase][-1] is stage
+
+
 # ---------------------------------------------------------------------------
 # Transition logic
 # ---------------------------------------------------------------------------

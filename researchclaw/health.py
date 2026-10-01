@@ -679,6 +679,23 @@ def check_acp_agent(agent_command: str) -> CheckResult:
     )
 
 
+def check_claude_cli(binary: str) -> CheckResult:
+    """Check that the Claude Code CLI used by the claude_cli provider is on PATH."""
+    resolved = shutil.which(binary)
+    if resolved:
+        return CheckResult(
+            name="claude_cli",
+            status="pass",
+            detail=f"Claude Code CLI found: {resolved}",
+        )
+    return CheckResult(
+        name="claude_cli",
+        status="fail",
+        detail=f"Claude Code CLI '{binary}' not found on PATH",
+        fix="Install with `npm install -g @anthropic-ai/claude-code` or set llm.claude_cli.binary",
+    )
+
+
 def check_docker_runtime(config: RCConfig) -> CheckResult:
     """Check Docker daemon, image availability, and optional NVIDIA runtime."""
     from researchclaw.experiment.docker_sandbox import DockerSandbox
@@ -724,6 +741,7 @@ def run_doctor(config_path: str | Path) -> DoctorReport:
     experiment_mode = ""
     provider = ""
     acp_agent_command = "claude"
+    claude_cli_binary = "claude"
 
     try:
         config = RCConfig.load(path, check_paths=False)
@@ -735,11 +753,14 @@ def run_doctor(config_path: str | Path) -> DoctorReport:
         sandbox_python_path = config.experiment.sandbox.python_path
         experiment_mode = config.experiment.mode
         acp_agent_command = config.llm.acp.agent
+        claude_cli_binary = config.llm.claude_cli.binary
     except (FileNotFoundError, OSError, ValueError, yaml.YAMLError) as exc:
         logger.debug("Could not fully load config for doctor checks: %s", exc)
 
     if provider == "acp":
         checks.append(check_acp_agent(acp_agent_command))
+    elif provider == "claude_cli":
+        checks.append(check_claude_cli(claude_cli_binary))
     else:
         checks.append(check_llm_connectivity(base_url, api_key))
         checks.append(check_api_key_valid(base_url, api_key))

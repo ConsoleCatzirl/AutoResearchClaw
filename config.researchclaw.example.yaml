@@ -77,6 +77,25 @@ llm:
   # primary_model: "llama3.2"
   # fallback_models:
   #   - "mistral"
+  # --- claude_cli provider example (drives `claude -p`, no API key) ---
+  # provider: "claude_cli"
+  # claude_cli:
+  #   binary: "claude"
+  #   session_id: "my-paper"          # same slug -> same persistent conversation
+  #   auto_compact_granularity: "stage"   # "stage" | "phase" | "none"
+  #   timeout_sec: 1800
+  #   output_format: "text"
+  #   # cwd: empty (default) scopes the subprocess to the active run's
+  #   # directory so files the agent writes on its own initiative stay there.
+  #   cwd: ""
+  #   # Output style forced onto every call via `--settings`, overriding
+  #   # project/local .claude/settings*.json. Never "Learning" or
+  #   # "Explanatory": they inject "Insight" callouts into pipeline artifacts.
+  #   output_style: "default"
+  #   # If a claude-fable* model is blocked by usage-policy safeguards (false
+  #   # positives on dense academic prompts), retry once with this model.
+  #   # Empty disables the retry.
+  #   safeguard_fallback_model: "claude-opus-5-5"
 
 literature_search:
   # Stage 4 academic search backends, queried in this order.

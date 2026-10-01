@@ -26,6 +26,7 @@ from researchclaw.pipeline.stages import (
     TransitionOutcome,
     advance,
     gate_required,
+    is_phase_boundary,
 )
 from researchclaw.pipeline.contracts import CONTRACTS, StageContract
 from researchclaw.experiment.validator import (
@@ -466,7 +467,9 @@ def _run_collaboration_loop(
     try:
         if config is not None:
             from researchclaw.llm import create_llm_client
-            llm_client = create_llm_client(config)
+            llm_client = create_llm_client(
+                config, run_dir=run_dir, session_scope=stage.name
+            )
             topic_obj = getattr(config, "research", None)
             topic = topic_obj.topic if topic_obj else "Research"
         else:
@@ -638,8 +641,8 @@ def execute_stage(
 
     llm = None
     try:
-        if config.llm.provider == "acp":
-            llm = create_llm_client(config)
+        if config.llm.provider in ("acp", "claude_cli"):
+            llm = create_llm_client(config, run_dir=run_dir, session_scope=stage.name)
         else:
             candidate = LLMClient.from_rc_config(config)
             if candidate.config.base_url and candidate.config.api_key:
@@ -817,5 +820,27 @@ def execute_stage(
 
     # --- HITL post-stage hook ---
     result = _run_hitl_post_stage(stage, result, run_dir, adapters, config=config)
+
+    # --- Auto-compact the LLM session at stage/phase boundaries ---
+    # Each stage writes its artifacts to disk, so summarizing the in-session
+    # conversation history between stages is loss-tolerant. Only fires when
+    # the active client exposes a .compact() hook (currently ClaudeCliClient).
+    if (
+        result.status == StageStatus.DONE
+        and llm is not None
+        and hasattr(llm, "compact")
+    ):
+        granularity = getattr(
+            getattr(config.llm, "claude_cli", None),
+            "auto_compact_granularity",
+            "none",
+        )
+        if granularity == "stage" or (
+            granularity == "phase" and is_phase_boundary(stage)
+        ):
+            try:
+                llm.compact(reason=f"after {stage.name}")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Compaction after %s failed: %s", stage.name, exc)
 
     return result
