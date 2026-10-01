@@ -401,13 +401,14 @@ _KEYWORD_RULES: list[tuple[list[str], str]] = [
      "robotics_control"),
 
     # History — archival/documentary-evidence-driven topics. Deliberately
-    # narrow: "theory" (dialectical/derivation-driven prose+math) is NOT
-    # auto-detected here. Its vocabulary overlaps heavily with generic
+    # narrow: "theory" (dialectical/derivation-driven prose+math) and
+    # "application"/"llm_architecture" (practical implementation tiers) are
+    # NOT auto-detected here. Their vocabulary overlaps heavily with generic
     # philosophical/theoretical terms ("epistemic", "dialectic", "a priori",
     # "Hegelian") that are also common jargon in cognitive-science/ML
     # research — bare keyword matching on those produced false positives
     # against real, unrelated computational research topics. Set
-    # `project.profile` explicitly for that domain instead of relying on
+    # `project.profile` explicitly for those domains instead of relying on
     # detection.
     (["historiography", "primary source", "historical record",
       "intellectual history", "social history", "diplomatic history",

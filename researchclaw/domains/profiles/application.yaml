@@ -1,0 +1,64 @@
+domain_id: application
+display_name: Application / Implementation
+parent_domain: ""
+
+# Application papers apply a theory (see theory.yaml) into a concrete
+# method, then evaluate it computationally. Method and findings are treated
+# as one grouped arc rather than split into separate paper sections — this
+# is the "increasing practicality" tier between theory and llm_architecture.
+default_evidence_method: computational
+
+experiment_paradigm: comparison
+condition_terminology:
+  baseline: prior/simpler method
+  proposed: method
+  variant: ablation
+  input: dataset
+  metric: primary metric
+
+typical_file_structure:
+  config.py: "Experiment configuration and parameters"
+  data.py: "Data generation or loading"
+  methods.py: "Method implementation"
+  evaluate.py: "Evaluation and metrics"
+  main.py: "Entry point: setup → run → evaluate → report"
+
+entry_point: main.py
+
+core_libraries:
+  - numpy
+  - scipy
+  - pandas
+
+docker_image: researchclaw/sandbox-generic:latest
+gpu_required: false
+
+pip_packages:
+  - numpy
+  - scipy
+  - pandas
+  - scikit-learn
+
+metric_types:
+  - scalar
+  - structured
+
+evaluation_protocol: >
+  Implement the method derived from the theory tier, run it against the
+  prior/simpler baseline and an ablation, and report the primary metric
+  with the findings that follow directly from applying the method.
+statistical_tests:
+  - paired_t_test
+
+github_search_terms:
+  - method implementation applied research
+
+paper_keywords:
+  - method
+  - implementation
+  - applied
+
+code_generation_hints: >
+  This is the applied/method tier: implement the method that operationalizes
+  the theory, run it, and report findings in the same section arc (method
+  and findings are grouped, not split as in a benchmark-style paper).

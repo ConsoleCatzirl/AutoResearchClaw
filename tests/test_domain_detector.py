@@ -95,8 +95,8 @@ class TestProfileLoading:
         assert profile.experiment_paradigm == "progressive_spec"
         assert "hausman_test" in profile.statistical_tests
 
-    def test_theory_and_history_profiles_exist(self):
-        for domain_id in ["theory", "history"]:
+    def test_nonexperimental_profiles_exist(self):
+        for domain_id in ["theory", "history", "application", "llm_architecture"]:
             assert get_profile(domain_id) is not None, f"Missing profile: {domain_id}"
 
     def test_theory_profile_uses_derived_evidence_method(self):
@@ -107,6 +107,17 @@ class TestProfileLoading:
     def test_history_profile_uses_historic_evidence_method(self):
         profile = get_profile("history")
         assert profile is not None and profile.default_evidence_method == "historic"
+
+    def test_application_and_llm_architecture_are_computational(self):
+        for domain_id in ["application", "llm_architecture"]:
+            profile = get_profile(domain_id)
+            assert profile is not None
+            assert profile.default_evidence_method == "computational"
+
+    def test_application_topics_are_not_autodetected(self):
+        assert _keyword_detect("an application of the method to llm architecture") not in (
+            "application", "llm_architecture"
+        )
 
     def test_computational_profiles_default_to_computational_evidence(self):
         for domain_id in ["ml_vision", "physics_pde", "mathematics_numerical", "generic"]:
