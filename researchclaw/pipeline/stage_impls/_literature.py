@@ -952,6 +952,111 @@ _MAX_ABSTRACT_LEN = 800  # Truncate long abstracts to reduce token usage
 _MAX_CANDIDATES_CHARS = 100_000  # Cap total candidates text sent to LLM
 
 
+def _attempt_literature_widen(
+    run_dir: Path,
+    config: RCConfig,
+    llm: LLMClient,
+    pm: PromptManager,
+    *,
+    original_queries: list[str],
+    year_min: int,
+    existing_titles: set[str],
+    target: int,
+    current_count: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """One bounded widen-and-re-search pass for a too-thin Stage 5 screen.
+
+    Broadens the query set (`_expand_search_queries`-style broadened
+    variants of the original queries) and relaxes `year_min` toward 0 (never tightens it),
+    re-searches via the same real-API path Stage 4 uses, dedups against
+    `existing_titles`, and runs one more focused LLM screen call over just
+    the new candidates. Called at most once per Stage 5 execution — no
+    internal loop, no recursion.
+
+    Returns (newly_accepted_rows, widen_meta) — `widen_meta` is always
+    returned, even when nothing was found, so `stage-05/widen_meta.json`
+    documents what was tried.
+    """
+    from researchclaw.literature.search import search_papers_multi_query
+
+    widened_year_min = 0 if year_min else year_min
+    broadened = _expand_search_queries(original_queries, config.research.topic)
+    seen_q = {q.lower() for q in original_queries}
+    extra_queries: list[str] = []
+    for q in broadened:
+        q_norm = str(q).strip()
+        if q_norm and q_norm.lower() not in seen_q:
+            seen_q.add(q_norm.lower())
+            extra_queries.append(q_norm)
+
+    widen_meta: dict[str, Any] = {
+        "triggered": bool(extra_queries),
+        "pre_widen_shortlist_count": current_count,
+        "target": target,
+        "extra_queries": extra_queries,
+        "widened_year_min": widened_year_min,
+        "new_candidates_fetched": 0,
+        "new_candidates_accepted": 0,
+    }
+    if not extra_queries:
+        widen_meta["reason"] = "no additional queries available (no broadened variants)"
+        return [], widen_meta
+
+    try:
+        papers = search_papers_multi_query(
+            extra_queries,
+            year_min=widened_year_min,
+            **_literature_search_kwargs(config),
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("Stage 5 widen: re-search failed", exc_info=True)
+        widen_meta["reason"] = "re-search failed"
+        return [], widen_meta
+
+    new_candidates, _bib, _stats = _apply_post_collect_filters(
+        papers, config.literature_filters
+    )
+    new_titles_seen = set(existing_titles)
+    deduped_new: list[dict[str, Any]] = []
+    for c in new_candidates:
+        t = str(c.get("title", "")).lower().strip()
+        if t and t not in new_titles_seen:
+            new_titles_seen.add(t)
+            deduped_new.append(c)
+
+    widen_meta["new_candidates_fetched"] = len(deduped_new)
+    if not deduped_new:
+        widen_meta["reason"] = "no new candidates found after re-search + dedup"
+        return [], widen_meta
+
+    candidates_text = "\n".join(
+        json.dumps(c, ensure_ascii=False) for c in deduped_new[:80]
+    )
+    _overlay = _get_evolution_overlay(run_dir, "literature_screen")
+    sp = pm.for_stage(
+        "literature_screen",
+        evolution_overlay=_overlay,
+        topic=config.research.topic,
+        domains=", ".join(config.research.domains)
+        if config.research.domains
+        else "general",
+        quality_threshold=config.research.quality_threshold,
+        candidates_text=candidates_text,
+    )
+    resp = _chat_with_prompt(
+        llm, sp.system, sp.user, json_mode=sp.json_mode, max_tokens=sp.max_tokens,
+    )
+    payload = _safe_json_loads(resp.content, {})
+    raw = payload.get("shortlist") if isinstance(payload, dict) else None
+    accepted = (
+        [row for row in raw if isinstance(row, dict)]
+        if isinstance(raw, list)
+        else []
+    )
+    widen_meta["new_candidates_accepted"] = len(accepted)
+    return accepted, widen_meta
+
+
 def _execute_literature_screen(
     stage_dir: Path,
     run_dir: Path,
@@ -962,6 +1067,19 @@ def _execute_literature_screen(
     prompts: PromptManager | None = None,
 ) -> StageResult:
     candidates_text = _read_prior_artifact(run_dir, "candidates.jsonl") or ""
+
+    # queries.json / year_min, needed only if a widen pass ends up required.
+    _queries_data = _safe_json_loads(
+        _read_prior_artifact(run_dir, "queries.json") or "{}", {}
+    )
+    _original_queries: list[str] = (
+        _queries_data.get("queries", [])
+        if isinstance(_queries_data, dict)
+        else []
+    )
+    _year_min: int = (
+        _queries_data.get("year_min", 0) if isinstance(_queries_data, dict) else 0
+    ) or 0
 
     # --- P1-1: keyword relevance pre-filter ---
     # Before LLM screening, drop papers whose title+abstract share no keywords
@@ -1060,7 +1178,48 @@ def _execute_literature_screen(
                     parse_failed = True
         else:
             parse_failed = True
-    # T2.2: Ensure minimum shortlist size of 15 for adequate related work
+        # Debug: persist the raw model output + parse outcome so silent
+        # template-fallbacks can be diagnosed (truncation? markdown fences?
+        # malformed JSON?). The .txt file is the verbatim bytes; the .json
+        # file is the structured outcome.
+        try:
+            (stage_dir / "screen_response.raw.txt").write_text(
+                resp.content or "", encoding="utf-8"
+            )
+            (stage_dir / "screen_response.meta.json").write_text(
+                json.dumps(
+                    {
+                        "response_length_chars": len(resp.content or ""),
+                        "model": getattr(resp, "model", None),
+                        "finish_reason": getattr(resp, "finish_reason", None),
+                        "truncated": getattr(resp, "truncated", None),
+                        "prompt_tokens": getattr(resp, "prompt_tokens", None),
+                        "completion_tokens": getattr(resp, "completion_tokens", None),
+                        "total_tokens": getattr(resp, "total_tokens", None),
+                        "max_tokens_requested": sp.max_tokens,
+                        "json_mode": sp.json_mode,
+                        "candidates_text_chars": len(candidates_text),
+                        "json_parse_ok": isinstance(payload, dict)
+                        and bool(payload),
+                        "shortlist_key_present": isinstance(payload, dict)
+                        and "shortlist" in payload,
+                        "shortlist_is_list": isinstance(raw, list),
+                        "shortlist_length": len(raw) if isinstance(raw, list) else None,
+                        "model_rejected_all": model_rejected_all,
+                        "parse_failed": parse_failed,
+                    },
+                    indent=2,
+                    default=str,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:  # noqa: BLE001 — instrumentation must not break the stage
+            logger.warning("Failed to persist screen LLM response", exc_info=True)
+    # T2.2: Minimum shortlist size — backstop for sparse-pool runs, NOT a
+    # target. The prompt asks the screener to aim for 30-60 papers; this
+    # floor only kicks in if the model rejected aggressively or the
+    # candidate pool was too thin. Supplemental rows are relevance-ranked
+    # (see the backfill block below), so the quality dilution is bounded.
     _MIN_SHORTLIST = 15
     if model_rejected_all:
         # Strict screen returned an empty shortlist — do not backfill with
@@ -1094,6 +1253,38 @@ def _execute_literature_screen(
             evidence_refs=("stage-05/screen_meta.json",),
             decision="rejected_all",
         )
+
+    widen_meta: dict[str, Any] | None = None
+    if shortlist and len(shortlist) < _MIN_SHORTLIST and llm is not None:
+        _pm_widen = prompts or PromptManager()
+        _existing_titles_for_widen = {
+            str(s.get("title", "")).lower().strip() for s in shortlist
+        }
+        _widen_accepted, widen_meta = _attempt_literature_widen(
+            run_dir, config, llm, _pm_widen,
+            original_queries=_original_queries,
+            year_min=_year_min,
+            existing_titles=_existing_titles_for_widen,
+            target=_MIN_SHORTLIST,
+            current_count=len(shortlist),
+        )
+        if _widen_accepted:
+            for row in _widen_accepted:
+                title_lower = str(row.get("title", "")).lower().strip()
+                if title_lower and title_lower not in _existing_titles_for_widen:
+                    row.setdefault("keep_reason", "Widen pass: re-search + re-screen")
+                    shortlist.append(row)
+                    _existing_titles_for_widen.add(title_lower)
+            logger.info(
+                "Stage 5: Widen pass added %d papers (%d -> %d, target %d)",
+                len(_widen_accepted), widen_meta["pre_widen_shortlist_count"],
+                len(shortlist), _MIN_SHORTLIST,
+            )
+        (stage_dir / "widen_meta.json").write_text(
+            json.dumps(widen_meta, indent=2, default=str), encoding="utf-8",
+        )
+
+    shortlist_below_target = False
     if not shortlist:
         rows = (
             filtered_rows[:_MIN_SHORTLIST]
@@ -1110,31 +1301,130 @@ def _execute_literature_screen(
             )
             shortlist.append(item)
     elif len(shortlist) < _MIN_SHORTLIST:
-        # T2.2: LLM returned too few — supplement from filtered candidates
+        # T2.2/R1: LLM (plus the widen pass above) still returned too few —
+        # backfill from filtered candidates, but only relevance-ranked ones
+        # (keyword_overlap >= 2, stricter than the >= 1 bar that lets a row
+        # into `filtered_rows` at all — a single shared generic word like
+        # "study" or "analysis" is not enough to justify citing a paper),
+        # and capped at `max_backfill_fraction` of the final shortlist so
+        # padding can never dominate it. If the ranked pool can't fill even
+        # the capped amount, accept a smaller-than-target shortlist rather
+        # than lower the relevance bar further — flagged below.
         existing_titles = {
             str(s.get("title", "")).lower().strip() for s in shortlist
         }
+        pre_backfill_count = len(shortlist)
+        max_backfill = max(
+            0,
+            round(
+                _MIN_SHORTLIST * config.literature_filters.max_backfill_fraction
+            ),
+        )
+        backfill_budget = min(_MIN_SHORTLIST - pre_backfill_count, max_backfill)
+        backfilled = 0
         for row in filtered_rows:
-            if len(shortlist) >= _MIN_SHORTLIST:
+            if backfilled >= backfill_budget:
                 break
+            if row.get("keyword_overlap", 0) < 2:
+                continue
             title_lower = str(row.get("title", "")).lower().strip()
             if title_lower and title_lower not in existing_titles:
                 row.setdefault("relevance_score", 0.5)
                 row.setdefault("quality_score", 0.5)
-                row.setdefault("keep_reason", "Supplemented to meet minimum shortlist")
+                row.setdefault(
+                    "keep_reason",
+                    "Supplemented (relevance-ranked, keyword_overlap>=2)",
+                )
                 shortlist.append(row)
                 existing_titles.add(title_lower)
+                backfilled += 1
+        if len(shortlist) < _MIN_SHORTLIST:
+            shortlist_below_target = True
         logger.info(
-            "Stage 5: Supplemented shortlist to %d papers (minimum: %d)",
-            len(shortlist), _MIN_SHORTLIST,
+            "Stage 5: Backfilled %d relevance-ranked papers (%d -> %d, "
+            "target %d, capped at %d)%s",
+            backfilled, pre_backfill_count, len(shortlist), _MIN_SHORTLIST,
+            max_backfill,
+            " — BELOW TARGET, accepted smaller shortlist" if shortlist_below_target else "",
         )
+    # preserve_seeds: merge all seed-file papers into the shortlist so the
+    # screener cannot drop canonical foundational works.
+    if config.literature_filters.preserve_seeds and config.literature_filters.seed_file:
+        try:
+            from researchclaw.data import load_all_seed_papers as _load_seeds
+            _seed_papers = _load_seeds(config.literature_filters.seed_file)
+            _existing = {str(s.get("title", "")).lower().strip() for s in shortlist}
+            _preserved = 0
+            for sp in _seed_papers:
+                title = sp.get("title", "")
+                if not title or title.lower().strip() in _existing:
+                    continue
+                _real_abstract = str(sp.get("abstract", "")).strip()
+                shortlist.append({
+                    "id": f"seed-{sp.get('cite_key', sp.get('key', ''))}",
+                    "title": title,
+                    "authors": sp.get("authors", ""),
+                    "year": sp.get("year", ""),
+                    "venue": sp.get("venue", sp.get("journal", sp.get("publisher", ""))),
+                    "cite_key": sp.get("cite_key", sp.get("key", "")),
+                    "abstract": _real_abstract or f"Seeded foundational paper. {sp.get('relevance', '')}".strip(),
+                    # True only when the seed file supplies the paper's actual
+                    # abstract; the synthesized "Seeded foundational paper..."
+                    # text is curatorial commentary, not extractable content —
+                    # stage 6 uses this to decide LLM extraction vs. a
+                    # code-generated bibliographic card.
+                    "abstract_is_real": bool(_real_abstract),
+                    "relevance_note": sp.get("relevance", ""),
+                    "relevance_score": 1.0,
+                    "quality_score": 1.0,
+                    "keep_reason": "preserve_seeds: retained from seed file regardless of screener",
+                    "source": "seed_preserved",
+                    # url/doi are carried through so a seeded primary source
+                    # (e.g. an archive.org full-text link) stays fetchable
+                    # downstream instead of reducing to a bare reference.
+                    "url": sp.get("url", ""),
+                    "doi": sp.get("doi", ""),
+                })
+                _existing.add(title.lower().strip())
+                _preserved += 1
+            if _preserved:
+                logger.info("Stage 5: preserve_seeds merged %d seed papers into shortlist", _preserved)
+        except Exception:  # noqa: BLE001
+            logger.warning("preserve_seeds: failed to load seed file", exc_info=True)
+
     out = stage_dir / "shortlist.jsonl"
     _write_jsonl(out, shortlist)
+
+    _backfilled_count = sum(
+        1 for s in shortlist
+        if str(s.get("keep_reason", "")).startswith("Supplemented")
+    )
+    (stage_dir / "screen_meta.json").write_text(
+        json.dumps(
+            {
+                "outcome": "ok",
+                "shortlist_size": len(shortlist),
+                "target": _MIN_SHORTLIST,
+                "backfilled_count": _backfilled_count,
+                "backfilled_fraction": (
+                    round(_backfilled_count / len(shortlist), 3) if shortlist else 0.0
+                ),
+                "shortlist_below_target": shortlist_below_target,
+                "widen_pass_triggered": widen_meta is not None,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    _artifacts = ["shortlist.jsonl", "screen_meta.json"]
+    if widen_meta is not None:
+        _artifacts.append("widen_meta.json")
     return StageResult(
         stage=Stage.LITERATURE_SCREEN,
         status=StageStatus.DONE,
-        artifacts=("shortlist.jsonl",),
-        evidence_refs=("stage-05/shortlist.jsonl",),
+        artifacts=tuple(_artifacts),
+        evidence_refs=tuple(f"stage-05/{a}" for a in _artifacts),
     )
 
 
