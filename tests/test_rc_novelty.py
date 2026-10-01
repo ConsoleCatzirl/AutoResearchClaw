@@ -128,7 +128,14 @@ class TestComputeSimilarity:
 class TestBuildNoveltyQueries:
     def test_includes_topic(self) -> None:
         queries = _build_novelty_queries("Reinforcement Learning", "No hypotheses")
-        assert queries[0] == "Reinforcement Learning"
+        assert queries[0] == "reinforcement learning"
+
+    def test_truncates_long_topic_to_keywords(self) -> None:
+        long_topic = " ".join(f"distinctword{i}" for i in range(200))
+        queries = _build_novelty_queries(long_topic, "No hypotheses")
+        # A search-API query should never carry an essay-length string verbatim.
+        assert len(queries[0]) < len(long_topic)
+        assert queries[0].count(" ") <= 7  # capped at 8 keywords
 
     def test_extracts_hypothesis_titles(self) -> None:
         hyp_text = (
@@ -157,7 +164,7 @@ class TestBuildNoveltyQueries:
     def test_empty_hypotheses(self) -> None:
         queries = _build_novelty_queries("Topic", "")
         assert len(queries) >= 1
-        assert queries[0] == "Topic"
+        assert queries[0] == "topic"
 
 
 # ---------------------------------------------------------------------------

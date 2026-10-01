@@ -25,6 +25,8 @@ from researchclaw.pipeline._helpers import (
     _extract_topic_keywords,
     _extract_yaml_block,
     _get_evolution_overlay,
+    _repair_partial_quoted_scalars,
+    _repair_unquoted_colon_scalars,
     _parse_jsonl_rows,
     _read_prior_artifact,
     _safe_filename,
@@ -53,32 +55,33 @@ def _expand_search_queries(queries: list[str], topic: str) -> list[str]:
     expanded = list(queries)  # keep originals
     seen = {q.lower().strip() for q in queries}
 
-    # Extract key phrases from topic by splitting on common delimiters
-    # e.g. "Comparing A, B, and C on X with Y" → ["A", "B", "C", "X", "Y"]
-    topic_words = topic.split()
+    # Use extracted keywords rather than raw `topic.split()`: `research.topic`
+    # is often an essay-length paragraph, and naive first-N/last-N word
+    # slicing produced grammatical fragments ("establishes that a survey")
+    # instead of usable search terms.
+    topic_keywords = _extract_topic_keywords(topic)
 
-    # Generate shorter, broader queries from the topic
-    if len(topic_words) > 5:
-        # First 5 words as a broader query
-        broad = " ".join(topic_words[:5])
+    if topic_keywords:
+        # Broader query from the first handful of keywords
+        broad = " ".join(topic_keywords[:5])
         if broad.lower().strip() not in seen:
             expanded.append(broad)
             seen.add(broad.lower().strip())
 
-        # Last 5 words as another perspective
-        tail = " ".join(topic_words[-5:])
-        if tail.lower().strip() not in seen:
-            expanded.append(tail)
-            seen.add(tail.lower().strip())
+        # A second, distinct broader query from a later slice of keywords
+        if len(topic_keywords) > 5:
+            tail = " ".join(topic_keywords[5:10])
+            if tail.lower().strip() not in seen:
+                expanded.append(tail)
+                seen.add(tail.lower().strip())
 
-    # Add "survey" and "benchmark" variants of the topic
-    for suffix in ("survey", "benchmark", "comparison"):
-        # Take first 4 content words + suffix
-        short_topic = " ".join(topic_words[:4])
-        variant = f"{short_topic} {suffix}"
-        if variant.lower().strip() not in seen:
-            expanded.append(variant)
-            seen.add(variant.lower().strip())
+        # Add "survey" and "benchmark" variants of the topic
+        short_topic = " ".join(topic_keywords[:4])
+        for suffix in ("survey", "benchmark", "comparison"):
+            variant = f"{short_topic} {suffix}"
+            if variant.lower().strip() not in seen:
+                expanded.append(variant)
+                seen.add(variant.lower().strip())
 
     return expanded
 
@@ -107,6 +110,47 @@ def _collect_queries(raw: Any, out: list[str]) -> None:
                     out.append(v.strip())
 
 
+# `date_window: "YYYY-YYYY"` — accepts ASCII hyphen or en-dash between years.
+_DATE_WINDOW_RE = re.compile(r"\s*(\d{4})\s*[-–]\s*\d{4}")
+
+
+def _extract_plan_year_min(plan: object, *, default: int) -> int:
+    """Resolve `year_min` from a search plan, with fallback to `date_window`.
+
+    Lookup order:
+      1. ``plan.filters.min_year`` (canonical field). An explicit ``null``
+         here means "no year filter" (e.g. a history-profile plan citing
+         pre-2020 primary/secondary scholarship) and resolves to ``0``,
+         the sentinel ``search_papers_multi_query`` treats as unfiltered —
+         it must NOT fall through to *default*, or an intentional
+         no-filter plan silently gets an unwanted year floor.
+      2. ``plan.date_window`` lower bound (older plan shape)
+      3. *default*
+
+    Pure helper — kept out of the stage executor so it can be unit-tested.
+    """
+    if not isinstance(plan, dict):
+        return default
+    filters = plan.get("filters", {})
+    if isinstance(filters, dict) and "min_year" in filters:
+        min_year = filters["min_year"]
+        if min_year is None:
+            return 0
+        try:
+            return int(min_year)
+        except (ValueError, TypeError):
+            pass
+    date_window = plan.get("date_window")
+    if isinstance(date_window, str):
+        m = _DATE_WINDOW_RE.match(date_window)
+        if m:
+            try:
+                return int(m.group(1))
+            except (ValueError, TypeError):
+                pass
+    return default
+
+
 def _execute_search_strategy(
     stage_dir: Path,
     run_dir: Path,
@@ -120,6 +164,16 @@ def _execute_search_strategy(
     topic = config.research.topic
     plan: dict[str, Any] | None = None
     sources: list[dict[str, Any]] | None = None
+    # Track *why* the LLM plan didn't land so downstream artifacts can show
+    # it instead of silently rolling to the fallback. None = LLM path
+    # succeeded; a string code = LLM was tried and failed at the stated step.
+    plan_parse_error: str | None = "llm_unavailable"
+    # Captured for the strategy_response.raw.txt / .meta.json instrumentation
+    # below. Mirrors the same pattern stage 5 uses to diagnose silent
+    # structured-output failures.
+    resp: Any = None
+    sp: Any = None
+    payload: Any = None
     if llm is not None:
         _pm = prompts or PromptManager()
         _overlay = _get_evolution_overlay(run_dir, "search_strategy")
@@ -132,20 +186,84 @@ def _execute_search_strategy(
             max_tokens=sp.max_tokens,
         )
         payload = _safe_json_loads(resp.content, {})
-        if isinstance(payload, dict):
+        if not isinstance(payload, dict) or not payload:
+            plan_parse_error = "response_not_json_object"
+        else:
             yaml_text = str(payload.get("search_plan_yaml", "")).strip()
-            if yaml_text:
+            if not yaml_text:
+                plan_parse_error = "missing_search_plan_yaml_field"
+            else:
+                yaml_block = _extract_yaml_block(yaml_text)
                 try:
-                    parsed = yaml.safe_load(_extract_yaml_block(yaml_text))
+                    parsed = yaml.safe_load(yaml_block)
                 except yaml.YAMLError:
-                    parsed = None
+                    # Two independent, composable LLM quoting mistakes: a
+                    # list item whose quoted scalar is closed too early
+                    # (_repair_partial_quoted_scalars), and a plain scalar
+                    # (list item or mapping value) containing a bare
+                    # embedded colon (_repair_unquoted_colon_scalars, e.g.
+                    # "type: ignore" inside an unquoted topic/query string).
+                    # Apply both — order doesn't matter, they match disjoint
+                    # line shapes — before giving up.
+                    repaired = _repair_unquoted_colon_scalars(yaml_block)
+                    repaired = _repair_partial_quoted_scalars(repaired)
+                    try:
+                        parsed = yaml.safe_load(repaired)
+                    except yaml.YAMLError as exc:
+                        parsed = None
+                        plan_parse_error = f"search_plan_yaml_invalid: {exc.__class__.__name__}"
                 if isinstance(parsed, dict):
                     plan = parsed
+                    plan_parse_error = None
+                elif plan_parse_error is None or "search_plan_yaml_invalid" not in (plan_parse_error or ""):
+                    plan_parse_error = "search_plan_yaml_not_a_dict"
             src = payload.get("sources", [])
             if isinstance(src, list):
                 sources = [item for item in src if isinstance(item, dict)]
     model_plan_parsed = plan is not None
+
+    # Debug: persist the raw model output + parse outcome so silent fallbacks
+    # can be diagnosed (response not JSON? missing search_plan_yaml field?
+    # markdown-wrapped YAML the json parser can't peel?). Mirrors the
+    # `screen_response.raw.txt` / `.meta.json` pair stage 5 writes.
+    if resp is not None:
+        try:
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            (stage_dir / "strategy_response.raw.txt").write_text(
+                resp.content or "", encoding="utf-8"
+            )
+            (stage_dir / "strategy_response.meta.json").write_text(
+                json.dumps(
+                    {
+                        "response_length_chars": len(resp.content or ""),
+                        "model": getattr(resp, "model", None),
+                        "finish_reason": getattr(resp, "finish_reason", None),
+                        "truncated": getattr(resp, "truncated", None),
+                        "prompt_tokens": getattr(resp, "prompt_tokens", None),
+                        "completion_tokens": getattr(resp, "completion_tokens", None),
+                        "total_tokens": getattr(resp, "total_tokens", None),
+                        "max_tokens_requested": getattr(sp, "max_tokens", None),
+                        "json_mode": getattr(sp, "json_mode", None),
+                        "json_parse_ok": isinstance(payload, dict) and bool(payload),
+                        "search_plan_yaml_present": isinstance(payload, dict)
+                        and bool(str(payload.get("search_plan_yaml", "")).strip()),
+                        "plan_parse_error": plan_parse_error,
+                        "model_plan_parsed": model_plan_parsed,
+                    },
+                    indent=2,
+                    default=str,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:  # noqa: BLE001 — instrumentation must not break the stage
+            logger.warning("Failed to persist strategy LLM response", exc_info=True)
     if plan is None:
+        logger.warning(
+            "Stage 3: LLM plan unavailable (%s); using topic-derived fallback plan. "
+            "Fallback hardcodes min_year=2020 and naive topic-chunk queries — "
+            "edit search_plan.yaml AND queries.json before continuing if this matters.",
+            plan_parse_error,
+        )
         # Build smart fallback queries by extracting key terms from topic
         # instead of using the raw (often very long) topic string.
         _fallback_queries = _build_fallback_queries(topic)
@@ -247,12 +365,7 @@ def _execute_search_strategy(
         # Alternate schema: a flat top-level `queries` list.
         if not queries_list:
             _collect_queries(plan.get("queries"), queries_list)
-        filters = plan.get("filters", {})
-        if isinstance(filters, dict) and filters.get("min_year"):
-            try:
-                year_min = int(filters["min_year"])
-            except (ValueError, TypeError):
-                pass
+        year_min = _extract_plan_year_min(plan, default=year_min)
 
     # --- Sanitize queries: shorten overly long queries ---
     # LLMs often produce the full topic title as a query, which is too long for
@@ -353,19 +466,30 @@ def _execute_search_strategy(
             if len(unique_queries) >= 8:
                 break
     queries_list = unique_queries
-    silent_fallback = fell_back_to_defaults and model_plan_parsed
-    if silent_fallback:
+    silent_query_fallback = fell_back_to_defaults and model_plan_parsed
+    if silent_query_fallback:
         logger.warning(
             "Stage 3: model plan parsed but no queries harvested; "
             "queries.json fell back to topic-derived defaults"
         )
+    # Pick the most specific reason in order of severity: full plan failed >
+    # plan parsed but no queries > all good.
+    if not model_plan_parsed:
+        resolved_fallback_reason: str | None = (
+            f"model_plan_parse_failed: {plan_parse_error}"
+            if plan_parse_error and plan_parse_error != "llm_unavailable"
+            else plan_parse_error  # "llm_unavailable" or None
+        )
+    elif silent_query_fallback:
+        resolved_fallback_reason = "model_plan_used_unknown_schema"
+    else:
+        resolved_fallback_reason = None
     queries_meta = {
         "queries": queries_list,
         "year_min": year_min,
         "model_queries_extracted": model_plan_parsed and not fell_back_to_defaults,
-        "fallback_reason": (
-            "model_plan_used_unknown_schema" if silent_fallback else None
-        ),
+        "plan_fallback_used": not model_plan_parsed,
+        "fallback_reason": resolved_fallback_reason,
     }
     (stage_dir / "queries.json").write_text(
         json.dumps(queries_meta, indent=2),

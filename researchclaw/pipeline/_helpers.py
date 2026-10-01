@@ -509,6 +509,62 @@ def _extract_yaml_block(text: str) -> str:
     return text.strip()
 
 
+_PARTIAL_QUOTED_LIST_ITEM = re.compile(r'^(\s*-\s+)"([^"]*)"(\s+\S.*)$')
+
+
+def _repair_partial_quoted_scalars(text: str) -> str:
+    """Fix a recurring LLM quoting mistake in YAML list items.
+
+    Some models close a quoted scalar after only the first phrase, leaving
+    trailing unquoted words on the same line, e.g.:
+        - "graph attention" sparse
+    which YAML parses as a complete quoted scalar followed by a stray
+    trailing scalar — a block-collection parse error. Re-quote the whole
+    item (escaping embedded quotes/backslashes) so it parses as one scalar.
+    """
+    fixed_lines = []
+    for line in text.split("\n"):
+        m = _PARTIAL_QUOTED_LIST_ITEM.match(line)
+        if m:
+            prefix, quoted, rest = m.groups()
+            full = (quoted + rest).replace("\\", "\\\\").replace('"', '\\"')
+            line = f'{prefix}"{full}"'
+        fixed_lines.append(line)
+    return "\n".join(fixed_lines)
+
+
+_MAPPING_SCALAR_LINE = re.compile(
+    r"^(?P<indent>\s*)(?P<dash>-\s+)?(?P<key>[A-Za-z_][\w.-]*):\s+(?P<value>\S.*)$"
+)
+
+
+def _repair_unquoted_colon_scalars(text: str) -> str:
+    """Fix a recurring LLM mistake: a plain (unquoted) YAML scalar value that
+    itself contains a bare ``": "`` sequence or a trailing bare ``":"``, e.g.:
+        topic: markers (unsafe, type: ignore, TODO, assert, hedges)
+    A plain scalar can't contain ": " anywhere — YAML reads it as the start
+    of a nested mapping and raises "mapping values are not allowed here" at
+    that position, well past wherever the actual key/value separator was.
+    This affects both top-level ``key: value`` lines and ``- key: value``
+    list-item-as-mapping lines equally, so quote the whole value (escaping
+    embedded quotes/backslashes) whenever it isn't already quoted or a
+    flow/block collection indicator and contains an embedded colon.
+    """
+    fixed_lines = []
+    for line in text.split("\n"):
+        m = _MAPPING_SCALAR_LINE.match(line)
+        if m:
+            value = m.group("value")
+            first = value[0]
+            already_safe = first in "\"'[{|>&*!" or value.rstrip().endswith(("|", ">"))
+            needs_quoting = not already_safe and (": " in value or value.rstrip().endswith(":"))
+            if needs_quoting:
+                escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+                line = f'{m.group("indent")}{m.group("dash") or ""}{m.group("key")}: "{escaped}"'
+        fixed_lines.append(line)
+    return "\n".join(fixed_lines)
+
+
 def _safe_json_loads(text: str, default: Any) -> Any:
     """Parse JSON from text, handling noisy ACP output.
 

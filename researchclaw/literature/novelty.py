@@ -121,9 +121,19 @@ _STOP_WORDS = frozenset(
         "results",
         "performance",
         "evaluation",
+        # Connector/reporting words that survive naive tokenization of prose
+        # topic strings and would otherwise show up as literal "keywords".
+        "that",
+        "which",
+        "this",
+        "these",
+        "those",
+        "establishes",
+        "argues",
+        "states",
+        "claims",
     }
 )
-
 
 # ---------------------------------------------------------------------------
 # Keyword extraction
@@ -337,12 +347,25 @@ def check_novelty(
 
 def _build_novelty_queries(topic: str, hypotheses_text: str) -> list[str]:
     """Build targeted search queries from topic and hypotheses."""
-    queries = [topic]
+    # `topic` can be an essay-length blurb; search APIs need a short query,
+    # not the full text, so reduce it to its top keywords like every other
+    # query in this function.
+    topic_keywords = _extract_keywords(topic)[:8]
+    queries = [" ".join(topic_keywords)] if topic_keywords else [topic[:200]]
 
     # Extract hypothesis titles (## H1, ## H2, etc.)
     for match in re.finditer(r"^##\s+H\d+[:\s]*(.+)", hypotheses_text, re.MULTILINE):
         hyp_title = match.group(1).strip()
-        if hyp_title and len(hyp_title) > 10:
+        if not hyp_title or len(hyp_title) <= 10:
+            continue
+        if len(hyp_title) > 80:
+            # Derivation-based theory papers write hypothesis headings as a
+            # full claim sentence (often 150+ chars), not a short title —
+            # reduce these to keywords too rather than sending a run-on
+            # sentence to a search API as if it were a query.
+            hyp_keywords = _extract_keywords(hyp_title)[:8]
+            queries.append(" ".join(hyp_keywords) if hyp_keywords else hyp_title[:200])
+        else:
             queries.append(hyp_title[:200])
 
     # Extract key phrases from the hypotheses
