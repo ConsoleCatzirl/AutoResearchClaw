@@ -545,6 +545,149 @@ def test_pivot_decision_triggers_rollback_to_hypothesis_gen(
     assert history[0]["decision"] == "pivot"
 
 
+def test_to_stage_research_decision_with_pivot_rolls_back_and_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    run_dir: Path,
+    rc_config: RCConfig,
+    adapters: AdapterBundle,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Stopping exactly at --to-stage RESEARCH_DECISION must not freeze an
+    # unsettled PIVOT/REFINE verdict: since the rollback would fire here
+    # (pivot budget not yet exhausted), it takes priority over the stop,
+    # rolls back to HYPOTHESIS_GEN and retries, with the retry itself still
+    # capped at the same --to-stage.
+    seen: list[Stage] = []
+
+    def mock_execute_stage(stage: Stage, **kwargs) -> StageResult:
+        _ = kwargs
+        seen.append(stage)
+        if stage == Stage.RESEARCH_DECISION:
+            return _pivot_result(stage)
+        return _done(stage)
+
+    monkeypatch.setattr(rc_runner, "execute_stage", mock_execute_stage)
+    results = rc_runner.execute_pipeline(
+        run_dir=run_dir,
+        run_id="run-to-stage-pivot",
+        config=rc_config,
+        adapters=adapters,
+        to_stage=Stage.RESEARCH_DECISION,
+    )
+    from researchclaw.pipeline.stages import MAX_DECISION_PIVOTS
+
+    assert results[-1].stage == Stage.RESEARCH_DECISION
+    assert results[-1].decision == "pivot"
+    # Every mocked RESEARCH_DECISION call returns pivot, so the retry loop
+    # runs until the pivot budget is exhausted (MAX_DECISION_PIVOTS + 1
+    # attempts), then stops, never proceeding into PAPER_OUTLINE or beyond.
+    assert seen.count(Stage.RESEARCH_DECISION) == MAX_DECISION_PIVOTS + 1
+    assert seen.count(Stage.HYPOTHESIS_GEN) == MAX_DECISION_PIVOTS + 1
+    assert Stage.PAPER_OUTLINE not in seen
+    checkpoint = json.loads((run_dir / "checkpoint.json").read_text())
+    assert checkpoint["last_completed_stage"] == int(Stage.RESEARCH_DECISION)
+    out = capsys.readouterr().out
+    assert "rolling back" in out.lower()
+    assert "Reached --to-stage" in out
+
+
+def test_to_stage_research_decision_settles_after_one_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    run_dir: Path,
+    rc_config: RCConfig,
+    adapters: AdapterBundle,
+) -> None:
+    # First attempt returns REFINE, the retry returns PROCEED: the pipeline
+    # stops cleanly at --to-stage with a genuinely settled decision, having
+    # rolled back exactly once.
+    seen: list[Stage] = []
+    call_count = 0
+
+    def mock_execute_stage(stage: Stage, **kwargs) -> StageResult:
+        _ = kwargs
+        seen.append(stage)
+        nonlocal call_count
+        if stage == Stage.RESEARCH_DECISION:
+            call_count += 1
+            if call_count == 1:
+                return _refine_result(stage)
+            return _done(stage, artifacts=("decision.md",))
+        return _done(stage)
+
+    monkeypatch.setattr(rc_runner, "execute_stage", mock_execute_stage)
+    results = rc_runner.execute_pipeline(
+        run_dir=run_dir,
+        run_id="run-to-stage-settles",
+        config=rc_config,
+        adapters=adapters,
+        to_stage=Stage.RESEARCH_DECISION,
+    )
+    assert results[-1].stage == Stage.RESEARCH_DECISION
+    assert results[-1].decision == "proceed"  # _done()'s StageResult default
+    assert seen.count(Stage.RESEARCH_DECISION) == 2
+    assert seen.count(Stage.ITERATIVE_REFINE) == 2
+
+
+class TestEmptyMetricsGuardApplies:
+    def _write(self, run_dir: Path, dirname: str, payload: dict) -> None:
+        d = run_dir / dirname
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "experiment_summary.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_never_applies_before_the_first_pivot(self, tmp_path: Path) -> None:
+        self._write(tmp_path, "stage-14", {"metrics_summary": {}})
+        self._write(tmp_path, "stage-14_v0", {"metrics_summary": {}})
+        assert rc_runner._empty_metrics_guard_applies(tmp_path, 0) is False
+
+    def test_tracks_consecutive_empty_metrics_after_a_pivot(self, tmp_path: Path) -> None:
+        self._write(tmp_path, "stage-14", {"metrics_summary": {}})
+        self._write(tmp_path, "stage-14_v1", {"metrics_summary": {}})
+        assert rc_runner._empty_metrics_guard_applies(tmp_path, 1) is True
+        self._write(tmp_path, "stage-14_v1", {"metrics_summary": {"acc": 0.9}})
+        assert rc_runner._empty_metrics_guard_applies(tmp_path, 1) is False
+
+
+class TestConsecutiveEmptyMetricsEvidenceAware:
+    def _write(self, run_dir: Path, dirname: str, payload: dict) -> None:
+        d = run_dir / dirname
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "experiment_summary.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_numeric_metrics_in_either_cycle_are_not_empty(self, tmp_path: Path) -> None:
+        self._write(tmp_path, "stage-14", {"metrics_summary": {}})
+        self._write(tmp_path, "stage-14_v1", {"metrics_summary": {"acc": 0.9}})
+        assert rc_runner._consecutive_empty_metrics(tmp_path, 1) is False
+
+    def test_numeric_papers_with_no_metrics_in_both_cycles_are_empty(
+        self, tmp_path: Path,
+    ) -> None:
+        self._write(tmp_path, "stage-14", {"metrics_summary": {}})
+        self._write(tmp_path, "stage-14_v1", {"metrics_summary": {}})
+        assert rc_runner._consecutive_empty_metrics(tmp_path, 1) is True
+
+    def test_historic_papers_judged_by_evidence_items_not_metrics(
+        self, tmp_path: Path,
+    ) -> None:
+        self._write(tmp_path, "stage-14", {"evidence_method": "historic",
+                                           "evidence_items": [{"id": "e1"}]})
+        self._write(tmp_path, "stage-14_v1", {"evidence_method": "historic",
+                                              "evidence_items": []})
+        assert rc_runner._consecutive_empty_metrics(tmp_path, 1) is False
+
+    def test_derived_papers_empty_when_no_derivation_items_in_either_cycle(
+        self, tmp_path: Path,
+    ) -> None:
+        self._write(tmp_path, "stage-14", {"evidence_method": "derived",
+                                           "derivation_items": []})
+        self._write(tmp_path, "stage-14_v1", {"evidence_method": "derived",
+                                              "derivation_items": []})
+        assert rc_runner._consecutive_empty_metrics(tmp_path, 1) is True
+
+    def test_missing_previous_cycle_is_not_empty(self, tmp_path: Path) -> None:
+        self._write(tmp_path, "stage-14", {"metrics_summary": {}})
+        assert rc_runner._consecutive_empty_metrics(tmp_path, 1) is False
+
+
 def test_refine_decision_triggers_rollback_to_iterative_refine(
     monkeypatch: pytest.MonkeyPatch,
     run_dir: Path,
@@ -1126,3 +1269,23 @@ def test_imp21_stage6_empty_shortlist_gate_halts_pipeline_under_auto_approve(
     )
     assert summary["final_status"] == "paused"
     assert summary["stages_paused"] == 1
+
+
+def _decision_result(stage: Stage, decision: str, status: StageStatus = StageStatus.DONE) -> StageResult:
+    return StageResult(stage=stage, status=status, artifacts=(), decision=decision)
+
+
+def test_decision_route_covers_each_outcome(run_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    route = rc_runner._decision_route
+    pivot = _decision_result(Stage.RESEARCH_DECISION, "pivot")
+    assert route(run_dir, Stage.RESEARCH_DECISION, _decision_result(Stage.RESEARCH_DECISION, "proceed")) == ("none", 0)
+    assert route(run_dir, Stage.EXPERIMENT_RUN, pivot)[0] == "none"
+    failed = _decision_result(Stage.RESEARCH_DECISION, "pivot", StageStatus.FAILED)
+    assert route(run_dir, Stage.RESEARCH_DECISION, failed)[0] == "none"
+    assert route(run_dir, Stage.RESEARCH_DECISION, pivot) == ("rollback", 0)
+
+    monkeypatch.setattr(rc_runner, "_read_pivot_count", lambda _d: rc_runner.MAX_DECISION_PIVOTS)
+    monkeypatch.setattr(rc_runner, "_consecutive_empty_metrics", lambda _d, _n: False)
+    assert route(run_dir, Stage.RESEARCH_DECISION, pivot)[0] == "exhausted"
+    monkeypatch.setattr(rc_runner, "_consecutive_empty_metrics", lambda _d, _n: True)
+    assert route(run_dir, Stage.RESEARCH_DECISION, pivot)[0] == "forced_proceed"

@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time as _time
 from pathlib import Path
+from typing import Any
 
 from researchclaw.adapters import AdapterBundle
 from researchclaw.config import RCConfig
@@ -670,10 +671,36 @@ def execute_pipeline(
             _write_checkpoint(run_dir, stage, run_id, adapters=adapters)
 
         # ── Stop after to_stage if specified ──
-        if to_stage is not None and stage == to_stage:
+        # Exception: an unsettled PIVOT/REFINE verdict at RESEARCH_DECISION
+        # that is about to roll back (i.e. not itself forced through by
+        # MAX_DECISION_PIVOTS or the consecutive-empty-metrics guard; see
+        # _decision_route, which the PIVOT/REFINE block below shares) takes
+        # priority over stopping here. Honoring --to-stage in that case
+        # froze the unsettled state on disk: checkpoint.json reports the
+        # decision stage reached, indistinguishable from a settled PROCEED
+        # to anything reading last_completed_stage alone. Falling through to
+        # the rollback instead lets it roll back and recurse; the recursive
+        # call re-applies the SAME to_stage, so the retry still stops for
+        # review at the requested point rather than running past it.
+        _will_roll_back_here = _decision_route(run_dir, stage, result)[0] == "rollback"
+        if to_stage is not None and stage == to_stage and not _will_roll_back_here:
             logger.info("[%s] Reached --to-stage %s, stopping.", run_id, stage.name)
             print(f"[{run_id}] Reached --to-stage {stage.name}, stopping pipeline.")
             break
+        if to_stage is not None and stage == to_stage and _will_roll_back_here:
+            logger.info(
+                "[%s] Reached --to-stage %s with decision %s: rolling back "
+                "to %s and retrying instead of stopping (the retry keeps "
+                "the same --to-stage %s cap).",
+                run_id, stage.name, result.decision.upper(),
+                DECISION_ROLLBACK[result.decision].name, to_stage.name,
+            )
+            print(
+                f"[{run_id}] Reached --to-stage {stage.name} with decision "
+                f"{result.decision.upper()}, rolling back to "
+                f"{DECISION_ROLLBACK[result.decision].name} and retrying "
+                f"(still capped at --to-stage {stage.name})."
+            )
 
         # --- Experiment diagnosis + repair after Stage 14 (result_analysis) ---
         if (
@@ -706,14 +733,10 @@ def execute_pipeline(
             _write_heartbeat(run_dir, stage, run_id)
 
         # --- PIVOT/REFINE decision handling ---
-        if (
-            stage == Stage.RESEARCH_DECISION
-            and result.status == StageStatus.DONE
-            and result.decision in DECISION_ROLLBACK
-        ):
-            pivot_count = _read_pivot_count(run_dir)
+        _route, pivot_count = _decision_route(run_dir, stage, result)
+        if _route != "none":
             # R6-4: Skip REFINE if experiment metrics are empty for consecutive cycles
-            if pivot_count > 0 and _consecutive_empty_metrics(run_dir, pivot_count):
+            if _route == "forced_proceed":
                 logger.warning(
                     "Consecutive REFINE cycles produced empty metrics — forcing PROCEED"
                 )
@@ -723,7 +746,7 @@ def execute_pipeline(
                 # BUG-211: Promote best stage-14 before proceeding with
                 # empty data — an earlier iteration may have real metrics.
                 _promote_best_stage14(run_dir, config)
-            elif pivot_count < MAX_DECISION_PIVOTS:
+            elif _route == "rollback":
                 rollback_target = DECISION_ROLLBACK[result.decision]
                 # Agent-based modes: REFINE means re-run the agent atomically.
                 # Stage 13 ITERATIVE_REFINE is a no-op for these modes (it
@@ -774,6 +797,7 @@ def execute_pipeline(
                     config=config,
                     adapters=adapters,
                     from_stage=rollback_target,
+                    to_stage=to_stage,
                     auto_approve_gates=auto_approve_gates,
                     stop_on_gate=stop_on_gate,
                     skip_noncritical=skip_noncritical,
@@ -1329,8 +1353,51 @@ def _version_rollback_stages(
             )
 
 
+def _decision_route(
+    run_dir: Path, stage: Stage, result: StageResult
+) -> tuple[str, int]:
+    """What the pipeline does with a stage's verdict, and the pivot count.
+
+    ``"none"`` -- not an unsettled PIVOT/REFINE at RESEARCH_DECISION;
+    ``"forced_proceed"`` -- the empty-metrics guard overrides it;
+    ``"rollback"`` -- roll back and retry; ``"exhausted"`` -- the pivot cap
+    is reached, so proceed. The rollback block and the ``--to-stage`` check
+    both route through this, so they cannot disagree.
+    """
+    if not (
+        stage == Stage.RESEARCH_DECISION
+        and result.status == StageStatus.DONE
+        and result.decision in DECISION_ROLLBACK
+    ):
+        return "none", 0
+    pivot_count = _read_pivot_count(run_dir)
+    if _empty_metrics_guard_applies(run_dir, pivot_count):
+        return "forced_proceed", pivot_count
+    if pivot_count < MAX_DECISION_PIVOTS:
+        return "rollback", pivot_count
+    return "exhausted", pivot_count
+
+
+def _empty_metrics_guard_applies(run_dir: Path, pivot_count: int) -> bool:
+    """True when a PIVOT/REFINE verdict must be forced through to PROCEED
+    because consecutive cycles produced no usable results (R6-4).
+
+    The single definition used by both the rollback block and the
+    ``--to-stage`` check that has to predict that block's outcome.
+    """
+    return pivot_count > 0 and _consecutive_empty_metrics(run_dir, pivot_count)
+
+
 def _consecutive_empty_metrics(run_dir: Path, pivot_count: int) -> bool:
-    """R6-4: Check if the current and previous REFINE cycles both produced empty metrics."""
+    """R6-4: Check if the current and previous REFINE cycles both produced empty metrics.
+
+    evidence_method-aware: historic/derived papers carry no numeric
+    metrics_summary by design. Their per-cycle content is `evidence_items`
+    (historic) or `derivation_items` (derived) instead, so checking only
+    metrics_summary/best_run.metrics would report "empty metrics" on every
+    cycle regardless of whether real evidence was gathered, force-PROCEEDing
+    (and blocking the --to-stage rollback-and-retry) after the first REFINE.
+    """
     # Check the most recent experiment_summary.json (stage-14) and its versioned predecessor.
     # BUG-215: When stage-14/ doesn't exist (renamed to stage-14_v{N} without
     # promotion), fall back to the latest versioned directory as "current".
@@ -1343,22 +1410,37 @@ def _consecutive_empty_metrics(run_dir: Path, pivot_count: int) -> bool:
                 current = alt
                 break
     prev = run_dir / f"stage-14_v{pivot_count}" / "experiment_summary.json"
+
+    summaries: list[dict[str, Any]] = []
     for path in (current, prev):
         if not path.exists():
             return False
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            # Check all possible metric locations
-            has_metrics = False
-            ms = data.get("metrics_summary", {})
-            if isinstance(ms, dict) and ms:
-                has_metrics = True
-            br = data.get("best_run", {})
-            if isinstance(br, dict) and br.get("metrics"):
-                has_metrics = True
-            if has_metrics:
-                return False  # At least one cycle had real metrics
-        except (json.JSONDecodeError, OSError, AttributeError):
+        except (json.JSONDecodeError, OSError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        summaries.append(data)
+
+    evidence_method = summaries[0].get("evidence_method") or summaries[1].get(
+        "evidence_method"
+    )
+    if evidence_method in ("historic", "derived"):
+        key = "evidence_items" if evidence_method == "historic" else "derivation_items"
+        for data in summaries:
+            items = data.get(key)
+            if isinstance(items, list) and items:
+                return False  # at least one cycle produced real evidence
+        return True  # both cycles came up genuinely empty
+
+    for data in summaries:
+        # Check all possible metric locations
+        ms = data.get("metrics_summary", {})
+        if isinstance(ms, dict) and ms:
+            return False  # At least one cycle had real metrics
+        br = data.get("best_run", {})
+        if isinstance(br, dict) and br.get("metrics"):
             return False
     return True  # Both cycles had empty metrics
 
