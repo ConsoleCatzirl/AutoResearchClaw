@@ -15,6 +15,7 @@ from researchclaw.adapters import AdapterBundle
 from researchclaw.config import RCConfig
 from researchclaw.evolution import EvolutionStore, extract_lessons
 from researchclaw.knowledge.base import write_stage_to_kb
+from researchclaw.pipeline._helpers import auto_version_completed_stage
 from researchclaw.pipeline.executor import StageResult, execute_stage
 from researchclaw.pipeline.stages import (
     DECISION_ROLLBACK,
@@ -525,6 +526,14 @@ def execute_pipeline(
             _promote_best_stage14(run_dir, config)
 
         t0 = _time.monotonic()
+
+        # Re-entry safety net: if this stage already has completed output
+        # from a prior run (manual --from-stage, a rerun after a pipeline
+        # fix, etc.), snapshot it to stage-NN_v{k}/ before execute_stage
+        # overwrites it in place. No-op for a stage's first execution, and
+        # a no-op when a caller (e.g. PIVOT/REFINE) already versioned it
+        # away via _version_rollback_stages -- stage_dir won't exist by then.
+        auto_version_completed_stage(run_dir, stage_num)
 
         result = execute_stage(
             stage,

@@ -395,6 +395,20 @@ def _read_best_analysis(run_dir: Path) -> str:
     return _read_prior_artifact(run_dir, "analysis.md") or ""
 
 
+_STAGE_DIR_RE = re.compile(r"^stage-\d+(_v\d+)?$")
+
+
+def _stage_dirs(run_dir: Path) -> list[Path]:
+    """Exact stage directories (``stage-07``, ``stage-13_v2``, ...).
+
+    A plain ``stage-*`` glob also matches archived or rolled-back siblings
+    such as ``stage-05.old``; those sort after ``stage-05`` alphabetically,
+    so a reverse-sorted scan would silently prefer stale archived content
+    over the live stage output.
+    """
+    return [p for p in run_dir.glob("stage-*") if _STAGE_DIR_RE.match(p.name)]
+
+
 def _read_prior_artifact(run_dir: Path, filename: str) -> str | None:
     # R14-2: Sort so non-versioned dirs (stage-13) come before versioned (stage-13_v1).
     # Within the same stage number, prefer the latest (non-versioned) copy.
@@ -409,7 +423,7 @@ def _read_prior_artifact(run_dir: Path, filename: str) -> str | None:
                 return (name, -999)
         return (name, 0)  # Non-versioned: highest priority
 
-    for stage_subdir in sorted(run_dir.glob("stage-*"), key=_stage_sort_key, reverse=True):
+    for stage_subdir in sorted(_stage_dirs(run_dir), key=_stage_sort_key, reverse=True):
         candidate = stage_subdir / filename
         if candidate.is_file():
             try:
@@ -434,11 +448,103 @@ def _find_prior_file(run_dir: Path, filename: str) -> Path | None:
                 return (name, -999)
         return (name, 0)
 
-    for stage_subdir in sorted(run_dir.glob("stage-*"), key=_stage_sort_key, reverse=True):
+    for stage_subdir in sorted(_stage_dirs(run_dir), key=_stage_sort_key, reverse=True):
         candidate = stage_subdir / filename
         if candidate.is_file():
             return candidate
     return None
+
+
+_STAGE_VERSION_RE = re.compile(r"^stage-(\d+)_v(\d+)$")
+
+
+def next_stage_version(run_dir: Path, stage_num: int) -> int:
+    """Return the next unused ``stage-{stage_num:02d}_v{N}`` suffix."""
+    existing: list[int] = []
+    for p in run_dir.glob(f"stage-{stage_num:02d}_v*"):
+        m = _STAGE_VERSION_RE.match(p.name)
+        if m:
+            existing.append(int(m.group(2)))
+    return max(existing, default=0) + 1
+
+
+def latest_own_version_dir(run_dir: Path, stage_num: int) -> Path | None:
+    """Return this stage's own most recent versioned sibling directory.
+
+    Once ``auto_version_completed_stage`` (executor/runner) has snapshotted a
+    stage's prior completed output to ``stage-{NN}_v{k}/`` before
+    re-executing it, this lets the *same* stage's new run look back at what
+    it produced last time — e.g. Stage 4 reusing previously-fetched
+    candidates instead of re-querying every API from scratch, or Stage 6
+    reusing an already-extracted card for a source that reappears unchanged.
+    Returns ``None`` if this stage has never been re-run before.
+    """
+    best_version = -1
+    best_dir: Path | None = None
+    for p in run_dir.glob(f"stage-{stage_num:02d}_v*"):
+        m = _STAGE_VERSION_RE.match(p.name)
+        if not m:
+            continue
+        version = int(m.group(2))
+        if version > best_version:
+            best_version = version
+            best_dir = p
+    return best_dir
+
+
+def auto_version_completed_stage(run_dir: Path, stage_num: int) -> Path | None:
+    """Snapshot a stage's existing COMPLETED output before it gets re-run.
+
+    ``execute_stage`` recreates ``stage-{NN}/`` with ``mkdir(exist_ok=True)``
+    and overwrites files in place — fine the first time a stage runs, but
+    silently destructive on re-entry (manual ``--from-stage``, a rerun after
+    fixing a pipeline bug, etc.): anything the new run doesn't happen to
+    regenerate, or regenerates worse, is gone with no way back. The internal
+    PIVOT/REFINE rollback loop already avoids this via
+    ``_version_rollback_stages`` in ``runner.py``; this is the same
+    ``stage-{NN}_v{k}`` versioning convention applied generically to every
+    stage (re-)execution regardless of caller, so manual re-entry gets the
+    same safety net.
+
+    Only versions a directory that shows real completed prior work
+    (``decision.json`` with ``status == "done"``) — a directory left behind
+    by an in-progress or failed attempt within the same invocation is not
+    prior work worth preserving, and must not be snapshotted as if it were.
+    Called unconditionally before every stage execution; a no-op (returns
+    ``None``) for the common case where the stage hasn't run yet, or was
+    already versioned away by an explicit caller (e.g. PIVOT/REFINE).
+    """
+    stage_dir = run_dir / f"stage-{stage_num:02d}"
+    if not stage_dir.exists():
+        return None
+    decision_path = stage_dir / "decision.json"
+    if not decision_path.is_file():
+        return None
+    try:
+        decision = json.loads(decision_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+    if not isinstance(decision, dict) or decision.get("status") != "done":
+        return None
+    version = next_stage_version(run_dir, stage_num)
+    version_dir = run_dir / f"stage-{stage_num:02d}_v{version}"
+    try:
+        stage_dir.rename(version_dir)
+    except OSError:
+        # A permissions or filesystem problem must not abort the run before
+        # the stage starts. The stage then overwrites in place, exactly as it
+        # did before versioning existed; say so loudly.
+        logger.error(
+            "Stage %02d: could not snapshot %s to %s; its prior output will "
+            "be overwritten in place",
+            stage_num, stage_dir.name, version_dir.name, exc_info=True,
+        )
+        return None
+    logger.info(
+        "Stage %02d: snapshotted prior completed run to %s before re-execution",
+        stage_num, version_dir.name,
+    )
+    return version_dir
 
 
 def _load_hardware_profile(run_dir: Path) -> dict[str, Any] | None:
