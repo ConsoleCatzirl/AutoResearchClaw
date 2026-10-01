@@ -36,6 +36,7 @@ from researchclaw.pipeline._helpers import (
 )
 from researchclaw.pipeline.stages import Stage, StageStatus
 from researchclaw.prompts import PromptManager
+from researchclaw.web.source_cache import SourceCache
 
 logger = logging.getLogger(__name__)
 
@@ -599,6 +600,92 @@ def _apply_post_collect_filters(
         "src_counts": src_counts,
     }
     return candidates, bibtex_entries, stats
+
+
+def _fetch_full_text_into_cards(
+    cards: list[dict[str, Any]],
+    source_by_cite_key: dict[str, dict[str, Any]],
+    *,
+    artifacts_dir: Path,
+    run_id: str,
+    budget_sec: int,
+    max_workers: int = 4,
+) -> None:
+    """Fetch each card's source into the shared cache and record
+    ``card["source_path"]`` (relative to *artifacts_dir* when possible).
+
+    Fetches run in a small thread pool under one wall-clock budget, are
+    de-duplicated per (url, doi), and never break the stage: a failed or
+    unfinished fetch just leaves that card without a ``source_path``.
+    """
+    import queue
+    import threading
+
+    jobs: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for card in cards:
+        cite_key = str(card.get("cite_key", "")).strip()
+        src = source_by_cite_key.get(cite_key)
+        if not src or not src.get("url"):
+            continue
+        jobs.setdefault((str(src["url"]), str(src.get("doi") or "")), []).append(card)
+    if not jobs:
+        return
+
+    cache = SourceCache(artifacts_dir)
+    pending: queue.Queue[tuple[str, str]] = queue.Queue()
+    for key in jobs:
+        pending.put(key)
+    results: dict[tuple[str, str], Any] = {}
+    lock = threading.Lock()
+    all_done = threading.Event()
+    stop = threading.Event()
+
+    def _worker() -> None:
+        while not stop.is_set():
+            try:
+                key = pending.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                outcome: Any = cache.get_or_fetch(
+                    key[0], doi=key[1] or None, run_id=run_id
+                )
+            except Exception as exc:  # noqa: BLE001 — a fetch failure must not break the stage
+                outcome = exc
+            with lock:
+                results[key] = outcome
+                if len(results) == len(jobs):
+                    all_done.set()
+
+    # Daemon threads: a fetch still running when the budget expires must not
+    # hold up the process, and ``stop`` keeps the workers from starting new
+    # fetches once the stage has moved on.
+    for _ in range(max(1, min(max_workers, len(jobs)))):
+        threading.Thread(target=_worker, daemon=True).start()
+
+    finished = all_done.wait(timeout=max(1, budget_sec))
+    stop.set()
+    with lock:
+        snapshot = dict(results)
+    if not finished:
+        logger.warning(
+            "KNOWLEDGE_EXTRACT: full-text fetch budget (%ds) expired with %d of "
+            "%d source(s) unfinished; their cards have no source_path",
+            budget_sec, len(jobs) - len(snapshot), len(jobs),
+        )
+    for key, outcome in snapshot.items():
+        if isinstance(outcome, Exception):
+            logger.warning(
+                "KNOWLEDGE_EXTRACT: source fetch failed for %s: %s", key[0], outcome,
+            )
+            continue
+        if outcome.success and outcome.fulltext_path:
+            try:
+                path = str(outcome.fulltext_path.relative_to(artifacts_dir))
+            except ValueError:
+                path = str(outcome.fulltext_path)
+            for card in jobs[key]:
+                card["source_path"] = path
 
 
 def _execute_literature_collect(
@@ -1486,12 +1573,31 @@ def _execute_knowledge_extract(
             decision="upstream_blocked",
         )
 
+    # Look up each shortlisted row's url/doi by cite_key so cards can be
+    # backed by cached full text (see web/source_cache.py) rather than only
+    # the LLM-extracted abstract summary.
+    _shortlist_rows = _parse_jsonl_rows(shortlist)
+    _source_by_cite_key: dict[str, dict[str, str]] = {}
+    for _row in _shortlist_rows:
+        _ck = str(_row.get("cite_key", "")).strip()
+        if _ck:
+            _source_by_cite_key[_ck] = {
+                "url": str(_row.get("url", "")).strip(),
+                "doi": str(_row.get("doi", "")).strip(),
+            }
+
     # Inject web context from Stage 4 if available
     web_context = _read_prior_artifact(run_dir, "web_context.md") or ""
     if web_context:
         shortlist = shortlist + "\n\n--- Web Search Context ---\n" + web_context[:10_000]
 
     cards_dir = stage_dir / "cards"
+    # Clear stale cards from prior runs so old files don't pile up alongside
+    # fresh ones (cards were once named `card-N.md`; they are now
+    # `<cite_key>.md`, and without cleanup a rerun leaves both).
+    if cards_dir.is_dir():
+        for old in cards_dir.glob("*.md"):
+            old.unlink()
     cards_dir.mkdir(parents=True, exist_ok=True)
 
     # Non-computational domains get a card schema built around argument and
@@ -1566,14 +1672,87 @@ def _execute_knowledge_extract(
                     "cite_key": str(paper.get("cite_key", "")),
                 }
             cards.append(card)
+
+    # Ensure every seed-preserved shortlist row gets a card even when the LLM
+    # skips it — it reliably does, since the seed "abstract" is curatorial
+    # commentary (why the paper matters), not the paper's actual abstract,
+    # and the model correctly declines to fabricate content from it. Seeds
+    # with a genuine `abstract_is_real` were already offered to the LLM like
+    # any other row; only rows still missing a card after that get a
+    # code-generated bibliographic card here.
+    _covered_keys = {
+        str(c.get("cite_key", "")).strip() for c in cards if c.get("cite_key")
+    }
+    for _row in _shortlist_rows:
+        if _row.get("source") != "seed_preserved":
+            continue
+        _cite_key = str(_row.get("cite_key", "")).strip()
+        if not _cite_key or _cite_key in _covered_keys:
+            continue
+        seed_card: dict[str, Any] = {
+            k: "Not applicable: full text not retrieved for this seed entry"
+            for k in _card_fields
+        }
+        _note = str(_row.get("relevance_note", "")).strip() or "See relevance note in seed file"
+        seed_card[("thesis" if "thesis" in _card_fields else "findings")] = _note
+        if "limitations" in _card_fields:
+            seed_card["limitations"] = (
+                "Card is bibliographic only; no abstract was available to extract from"
+            )
+        seed_card.update({
+            "cite_key": _cite_key,
+            "title": _row.get("title", ""),
+            "citation": (
+                f"{_row.get('authors', '')} ({_row.get('year', '')}). "
+                f"{_row.get('title', '')}. {_row.get('venue', '')}"
+            ).strip(),
+        })
+        cards.append(seed_card)
+        _covered_keys.add(_cite_key)
+
+    # Fetch and cache each source's full text (see web/source_cache.py) so
+    # cards can point at real text on disk instead of only an LLM-extracted
+    # abstract summary. The cache lives at <artifacts>/sources/ (a sibling of
+    # the run dir), so a source already fetched by another run is reused.
+    _fetch_mode = config.literature_filters.fetch_full_text
+    if _fetch_mode == "always" or (
+        _fetch_mode == "auto" and _evidence_method_ke == "historic"
+    ):
+        _fetch_full_text_into_cards(
+            cards,
+            _source_by_cite_key,
+            artifacts_dir=run_dir.parent,
+            run_id=run_dir.name,
+            budget_sec=config.literature_filters.fetch_full_text_budget_sec,
+        )
+
+    # Card filenames are derived from `cite_key` so they collate
+    # alphabetically by author-year — matching how every other reference is
+    # surfaced (shortlist.jsonl, references.bib, synthesis citations). The
+    # LLM-emitted `card_id` is only a fallback when cite_key is missing;
+    # bare ordinal `card-N` is the last resort.
+    _used: set[str] = set()
     for idx, card in enumerate(cards):
-        card_id = _safe_filename(str(card.get("card_id", f"card-{idx + 1}")))
-        parts = [f"# {card.get('title', card_id)}", ""]
-        for key in _card_fields:
+        cite_key_raw = str(card.get("cite_key", "")).strip()
+        if cite_key_raw:
+            base = _safe_filename(cite_key_raw)
+        else:
+            fallback = str(card.get("card_id", "")).strip() or f"card-{idx + 1}"
+            base = _safe_filename(fallback)
+        # Disambiguate when multiple cards share a cite_key (e.g. two extracts
+        # from the same paper, or the LLM accidentally produced a duplicate).
+        name = base
+        suffix = 2
+        while name in _used:
+            name = f"{base}_{suffix:02d}"
+            suffix += 1
+        _used.add(name)
+        parts = [f"# {card.get('title', name)}", ""]
+        for key in (*_card_fields, "source_path"):
             parts.append(f"## {key.title()}")
             parts.append(str(card.get(key, "")))
             parts.append("")
-        (cards_dir / f"{card_id}.md").write_text("\n".join(parts), encoding="utf-8")
+        (cards_dir / f"{name}.md").write_text("\n".join(parts), encoding="utf-8")
     return StageResult(
         stage=Stage.KNOWLEDGE_EXTRACT,
         status=StageStatus.DONE,
