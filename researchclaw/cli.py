@@ -153,6 +153,54 @@ def _generate_run_id(topic: str) -> str:
     return f"rc-{ts}-{topic_hash}"
 
 
+def _paper_scoped_run_dir(
+    config: RCConfig, *, output: str | None
+) -> tuple[Path, str] | None:
+    """Return the stable per-paper run directory, or ``None`` if unset.
+
+    Multiple papers share this same codebase and ``artifacts/`` root.
+    When ``research_web.paper_id`` is configured, every run for that
+    paper resolves to the same ``artifacts/<paper_id>/`` directory keyed
+    by the paper's identity — not by when the run happened — so two
+    different papers always get two different directories, and the same
+    paper's stages always land back in its own directory rather than a
+    fresh timestamped one.
+    """
+    rweb = config.research_web
+    if rweb.paper_id and not output:
+        return Path(rweb.artifacts_dir) / rweb.paper_id, rweb.paper_id
+    return None
+
+
+def _find_resumable_run_dir(
+    topic: str, *, artifacts_root: Path = Path("artifacts")
+) -> Path | None:
+    """Find the newest prior run directory matching *topic*'s hash.
+
+    Used for ``--resume``/``--from-stage`` when no stable per-paper
+    directory and no explicit ``--output`` were given. Only directories
+    whose name ends in this exact topic's hash are considered, so
+    resuming one topic can never pick up a different topic's checkpoint
+    (and, by the same token, two topics that happen to run at the same
+    moment never collide on each other's run directory).
+    """
+    if not artifacts_root.is_dir():
+        return None
+    topic_hash = hashlib.sha256(topic.encode()).hexdigest()[:6]
+    candidates = sorted(
+        (
+            d for d in artifacts_root.iterdir()
+            if d.is_dir()
+            and d.name.startswith("rc-")
+            and d.name.endswith(f"-{topic_hash}")
+            and (d / "checkpoint.json").exists()
+        ),
+        key=lambda d: d.name,
+        reverse=True,  # newest first (timestamp in name)
+    )
+    return candidates[0] if candidates else None
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     resolved = _resolve_config_or_exit(args)
     if resolved is None:
@@ -253,32 +301,30 @@ def cmd_run(args: argparse.Namespace) -> int:
             return 1
 
     run_id = _generate_run_id(config.research.topic)
-    run_dir = Path(output or f"artifacts/{run_id}")
+
+    # When research_web.paper_id is set and no explicit --output was given,
+    # use a stable per-paper directory so multi-paper workflows can interleave
+    # stages without tracking timestamped run IDs.
+    _rweb = config.research_web
+    _paper_scoped = _paper_scoped_run_dir(config, output=output)
+    if _paper_scoped is not None:
+        run_dir, run_id = _paper_scoped
+    else:
+        run_dir = Path(output or f"artifacts/{run_id}")
 
     # BUG-119 / BUG-216: When --resume or --from-stage is used without
-    # --output, search for the most recent existing run directory that
-    # matches the topic.  Without this, --from-stage creates a new empty
-    # directory that has no prior stage artifacts.
-    if (resume or from_stage_name) and not output:
-        topic_hash = hashlib.sha256(config.research.topic.encode()).hexdigest()[:6]
-        artifacts_root = Path("artifacts")
-        if artifacts_root.is_dir():
-            candidates = sorted(
-                (
-                    d for d in artifacts_root.iterdir()
-                    if d.is_dir()
-                    and d.name.startswith("rc-")
-                    and d.name.endswith(f"-{topic_hash}")
-                    and (d / "checkpoint.json").exists()
-                ),
-                key=lambda d: d.name,
-                reverse=True,  # newest first (timestamp in name)
-            )
-            if candidates:
-                run_dir = candidates[0]
-                run_id = run_dir.name
-                print(f"Found existing run: {run_dir}")
-            elif from_stage_name:
+    # --output (and no stable paper dir), search for the most recent existing
+    # run directory that matches the topic.  Without this, --from-stage creates
+    # a new empty directory that has no prior stage artifacts.
+    if (resume or from_stage_name) and not output and not _rweb.paper_id:
+        found = _find_resumable_run_dir(config.research.topic)
+        if found is not None:
+            run_dir = found
+            run_id = found.name
+            print(f"Found existing run: {run_dir}")
+        else:
+            topic_hash = hashlib.sha256(config.research.topic.encode()).hexdigest()[:6]
+            if from_stage_name:
                 print(
                     f"Error: --from-stage {from_stage_name} requires prior "
                     f"stage artifacts, but no existing run found for topic "

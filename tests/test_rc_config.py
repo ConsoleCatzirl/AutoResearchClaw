@@ -453,3 +453,66 @@ def test_fetch_full_text_defaults_and_parsing() -> None:
     assert _parse_literature_filters_config({"fetch_full_text": "NEVER"}).fetch_full_text == "never"
     assert _parse_literature_filters_config({"fetch_full_text": "bogus"}).fetch_full_text == "auto"
     assert _parse_literature_filters_config({"fetch_full_text_budget_sec": 0}).fetch_full_text_budget_sec == 1
+
+
+def test_research_web_defaults_when_section_absent(tmp_path: Path):
+    cfg = RCConfig.load(_write_valid_config(tmp_path), check_paths=False)
+    assert cfg.research_web.paper_id == ""
+    assert cfg.research_web.rweb_file == ""
+    assert cfg.research_web.artifacts_dir == "artifacts"
+
+
+def test_research_web_section_parses(tmp_path: Path):
+    data = _valid_config_data()
+    data["research_web"] = {
+        "paper_id": "Method",
+        "rweb_file": "web.rweb",
+        "artifacts_dir": "out",
+    }
+    cfg = RCConfig.from_dict(data, project_root=tmp_path, check_paths=False)
+    assert (cfg.research_web.paper_id, cfg.research_web.rweb_file) == ("Method", "web.rweb")
+    assert cfg.research_web.artifacts_dir == "out"
+
+
+@pytest.mark.parametrize("bad", ["../escape", "a/b", "has space", "-lead", "sources", "Sources"])
+def test_unsafe_or_reserved_paper_id_is_rejected(bad: str):
+    from researchclaw.config import validate_config
+
+    data = _valid_config_data()
+    data["research_web"] = {"paper_id": bad}
+    result = validate_config(data, check_paths=False)
+    assert not result.ok
+    assert any("research_web.paper_id" in e for e in result.errors)
+
+
+@pytest.mark.parametrize("good", ["Method", "paper-1", "2nd_paper", "A"])
+def test_ordinary_paper_ids_are_accepted(good: str):
+    from researchclaw.config import validate_config
+
+    data = _valid_config_data()
+    data["research_web"] = {"paper_id": good}
+    result = validate_config(data, check_paths=False)
+    assert not any("research_web.paper_id" in e for e in result.errors)
+
+
+def _rweb_config(tmp_path: Path, text: str, paper_id: str = "B"):
+    (tmp_path / "web.rweb").write_text(text, encoding="utf-8")
+    data = _valid_config_data()
+    data["research_web"] = {"paper_id": paper_id, "rweb_file": str(tmp_path / "web.rweb")}
+    from researchclaw.config import validate_config
+
+    return validate_config(data, project_root=tmp_path, check_paths=False)
+
+
+def test_paper_id_must_exist_in_rweb_file(tmp_path: Path):
+    ok = _rweb_config(tmp_path, "paper A {}\npaper B {}\nA grounds B\n")
+    assert not any("research_web" in e for e in ok.errors)
+    bad = _rweb_config(tmp_path, "paper A {}\npaper B {}\nA grounds B\n", paper_id="Typo")
+    assert any("not a paper" in e for e in bad.errors)
+
+
+def test_invalid_rweb_file_is_a_config_error(tmp_path: Path):
+    cyclic = _rweb_config(tmp_path, "paper A {}\npaper B {}\nA grounds B\nB grounds A\n")
+    assert any("Cycle" in e for e in cyclic.errors)
+    garbage = _rweb_config(tmp_path, "paper {{{")
+    assert any("does not parse" in e for e in garbage.errors)

@@ -458,3 +458,217 @@ def test_main_dispatches_init(monkeypatch: pytest.MonkeyPatch) -> None:
     code = rc_cli.main(["init", "--force"])
     assert code == 0
     assert captured["args"].force is True
+
+
+
+
+# ---------------------------------------------------------------------------
+# Per-paper artifact directory uniqueness
+#
+# Multiple papers share this same codebase and ``artifacts/`` root, so
+# these tests verify two distinct papers never resolve to the same run
+# directory, and that a single paper always resolves back to its own
+# stable directory rather than drifting to a new timestamped one.
+# ---------------------------------------------------------------------------
+
+
+def _load_config_with_paper_id(config_path: Path, paper_id: str) -> object:
+    import dataclasses
+
+    from researchclaw.config import RCConfig
+
+    config = RCConfig.load(config_path, check_paths=False)
+    return dataclasses.replace(
+        config,
+        research_web=dataclasses.replace(config.research_web, paper_id=paper_id),
+    )
+
+
+class TestPaperScopedRunDir:
+    def test_no_paper_id_returns_none(self, tmp_path: Path) -> None:
+        from researchclaw.config import RCConfig
+
+        config_path = tmp_path / "config.arc.yaml"
+        _write_valid_config(config_path)
+        config = RCConfig.load(config_path, check_paths=False)
+        assert rc_cli._paper_scoped_run_dir(config, output=None) is None
+
+    def test_paper_id_yields_stable_directory(self, tmp_path: Path) -> None:
+        config_path = tmp_path / "config.arc.yaml"
+        _write_valid_config(config_path)
+        config = _load_config_with_paper_id(config_path, "PaperA")
+        result = rc_cli._paper_scoped_run_dir(config, output=None)
+        assert result is not None
+        run_dir, run_id = result
+        assert run_dir == Path("artifacts") / "PaperA"
+        assert run_id == "PaperA"
+
+    def test_distinct_paper_ids_yield_distinct_directories(self, tmp_path: Path) -> None:
+        config_path = tmp_path / "config.arc.yaml"
+        _write_valid_config(config_path)
+        a_config = _load_config_with_paper_id(config_path, "PaperA")
+        b_config = _load_config_with_paper_id(config_path, "PaperB")
+
+        a_dir, _ = rc_cli._paper_scoped_run_dir(a_config, output=None)
+        b_dir, _ = rc_cli._paper_scoped_run_dir(b_config, output=None)
+
+        assert a_dir != b_dir
+
+    def test_same_paper_id_is_idempotent_across_calls(self, tmp_path: Path) -> None:
+        """Resolving the same paper twice (e.g. two pipeline runs) must
+        always land back on the same directory, not a fresh one."""
+        config_path = tmp_path / "config.arc.yaml"
+        _write_valid_config(config_path)
+        config = _load_config_with_paper_id(config_path, "PaperA")
+
+        first, first_id = rc_cli._paper_scoped_run_dir(config, output=None)
+        second, second_id = rc_cli._paper_scoped_run_dir(config, output=None)
+
+        assert first == second
+        assert first_id == second_id
+
+    def test_explicit_output_overrides_paper_scoping(self, tmp_path: Path) -> None:
+        """--output is an explicit escape hatch and takes priority over
+        the stable per-paper directory."""
+        config_path = tmp_path / "config.arc.yaml"
+        _write_valid_config(config_path)
+        config = _load_config_with_paper_id(config_path, "PaperA")
+        assert rc_cli._paper_scoped_run_dir(config, output="custom/dir") is None
+
+
+class TestFindResumableRunDir:
+    def test_no_artifacts_dir_returns_none(self, tmp_path: Path) -> None:
+        result = rc_cli._find_resumable_run_dir(
+            "some topic", artifacts_root=tmp_path / "artifacts"
+        )
+        assert result is None
+
+    def test_finds_matching_topic_hash(self, tmp_path: Path) -> None:
+        import hashlib
+        import json
+
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        topic = "my unique research topic"
+        topic_hash = hashlib.sha256(topic.encode()).hexdigest()[:6]
+        run_dir = artifacts / f"rc-20260101-000000-{topic_hash}"
+        run_dir.mkdir()
+        (run_dir / "checkpoint.json").write_text(json.dumps({"last_completed_stage": 3}))
+
+        result = rc_cli._find_resumable_run_dir(topic, artifacts_root=artifacts)
+        assert result == run_dir
+
+    def test_ignores_other_topics_directories(self, tmp_path: Path) -> None:
+        """A directory matching a DIFFERENT topic's hash must never be
+        picked up — two topics running around the same time must not
+        collide on each other's checkpoint."""
+        import hashlib
+        import json
+
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        topic_a = "topic alpha"
+        topic_b = "topic beta"
+        hash_b = hashlib.sha256(topic_b.encode()).hexdigest()[:6]
+
+        other_run_dir = artifacts / f"rc-20260101-000000-{hash_b}"
+        other_run_dir.mkdir()
+        (other_run_dir / "checkpoint.json").write_text(json.dumps({"last_completed_stage": 3}))
+
+        result = rc_cli._find_resumable_run_dir(topic_a, artifacts_root=artifacts)
+        assert result is None
+
+    def test_picks_newest_when_multiple_match(self, tmp_path: Path) -> None:
+        import hashlib
+        import json
+
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        topic = "shared topic"
+        topic_hash = hashlib.sha256(topic.encode()).hexdigest()[:6]
+
+        older = artifacts / f"rc-20260101-000000-{topic_hash}"
+        newer = artifacts / f"rc-20260601-000000-{topic_hash}"
+        for d in (older, newer):
+            d.mkdir()
+            (d / "checkpoint.json").write_text(json.dumps({"last_completed_stage": 3}))
+
+        result = rc_cli._find_resumable_run_dir(topic, artifacts_root=artifacts)
+        assert result == newer
+
+    def test_ignores_directories_without_checkpoint(self, tmp_path: Path) -> None:
+        import hashlib
+
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        topic = "incomplete topic"
+        topic_hash = hashlib.sha256(topic.encode()).hexdigest()[:6]
+        (artifacts / f"rc-20260101-000000-{topic_hash}").mkdir()  # no checkpoint.json
+
+        result = rc_cli._find_resumable_run_dir(topic, artifacts_root=artifacts)
+        assert result is None
+
+
+def test_cmd_run_two_papers_write_to_disjoint_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end: two configs with different paper_ids, run back to
+    back, must produce two separate run directories under artifacts/ —
+    neither paper's stage artifacts land in the other's directory."""
+    import dataclasses
+    from unittest.mock import MagicMock
+
+    monkeypatch.chdir(tmp_path)
+
+    config_path = tmp_path / "config.arc.yaml"
+    _write_valid_config(config_path)
+
+    import researchclaw.pipeline.runner as runner_mod
+    seen_run_dirs: list[Path] = []
+
+    def _fake_execute_pipeline(**kw):
+        seen_run_dirs.append(kw["run_dir"])
+        return []
+
+    monkeypatch.setattr(runner_mod, "execute_pipeline", _fake_execute_pipeline)
+
+    mock_client = MagicMock()
+    mock_client.preflight.return_value = (True, "OK")
+    import researchclaw.llm as llm_mod
+    monkeypatch.setattr(llm_mod, "create_llm_client", lambda cfg: mock_client)
+
+    def _run_for_paper(paper_id: str) -> None:
+        args = argparse.Namespace(
+            config=str(config_path),
+            topic=None,
+            output=None,
+            from_stage=None,
+            auto_approve=True,
+            skip_preflight=True,
+            resume=False,
+            skip_noncritical_stage=False,
+            no_graceful_degradation=False,
+        )
+        # Patch RCConfig.load to inject this paper's paper_id, mirroring
+        # what a real per-paper config file's research_web block would do.
+        from researchclaw.config import RCConfig
+        orig_load = RCConfig.load
+
+        def _fake_load(path, **kwargs):
+            cfg = orig_load(path, **kwargs)
+            return dataclasses.replace(
+                cfg,
+                research_web=dataclasses.replace(cfg.research_web, paper_id=paper_id),
+            )
+
+        monkeypatch.setattr(RCConfig, "load", staticmethod(_fake_load))
+        rc_cli.cmd_run(args)
+        monkeypatch.setattr(RCConfig, "load", orig_load)
+
+    _run_for_paper("PaperAlpha")
+    _run_for_paper("PaperBeta")
+
+    assert len(seen_run_dirs) == 2
+    assert seen_run_dirs[0] != seen_run_dirs[1]
+    assert seen_run_dirs[0] == Path("artifacts") / "PaperAlpha"
+    assert seen_run_dirs[1] == Path("artifacts") / "PaperBeta"

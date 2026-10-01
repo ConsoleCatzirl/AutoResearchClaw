@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+import re
 import sys
 import yaml
 
@@ -941,6 +942,22 @@ class CalendarConfig:
 
 
 @dataclass(frozen=True)
+class ResearchWebConfig:
+    """Integration with a .rweb research-web file (multi-paper dependency DAG).
+
+    When ``paper_id`` is set, runs for this config write to a stable
+    ``<artifacts_dir>/<paper_id>/`` directory (instead of a timestamped one),
+    so several papers can share one ``artifacts/`` root and interleave stages.
+    When ``rweb_file`` is also set, the paper's attributes from the web are
+    added to the problem-decomposition context.
+    """
+
+    rweb_file: str = ""
+    paper_id: str = ""
+    artifacts_dir: str = "artifacts"
+
+
+@dataclass(frozen=True)
 class RCConfig:
     project: ProjectConfig
     research: ResearchConfig
@@ -980,6 +997,7 @@ class RCConfig:
         default_factory=QualityAssessorConfig
     )
     calendar: CalendarConfig = field(default_factory=CalendarConfig)
+    research_web: ResearchWebConfig = field(default_factory=ResearchWebConfig)
     # HITL Co-Pilot System
     hitl: object = field(default=None)  # HITLConfig (lazy import avoids circular dep)
 
@@ -1028,6 +1046,7 @@ class RCConfig:
         copilot_data = data.get("copilot") or {}
         quality_assessor_data = data.get("quality_assessor") or {}
         calendar_data = data.get("calendar") or {}
+        research_web_data = data.get("research_web") or {}
         hitl_data = data.get("hitl") or {}
 
         return cls(
@@ -1126,6 +1145,7 @@ class RCConfig:
             copilot=_parse_copilot_config(copilot_data),
             quality_assessor=_parse_quality_assessor_config(quality_assessor_data),
             calendar=_parse_calendar_config(calendar_data),
+            research_web=_parse_research_web_config(research_web_data),
             hitl=_parse_hitl_config(hitl_data),
         )
 
@@ -1183,6 +1203,42 @@ class RCConfig:
         return cls.from_dict(data, project_root=resolved_root, check_paths=check_paths)
 
 
+def _check_rweb_paper(
+    data: dict[str, Any],
+    paper_id: str,
+    project_root: Path | None,
+    errors: list[str],
+    warnings: list[str],
+) -> None:
+    """Parse and validate ``research_web.rweb_file`` and require that
+    *paper_id* is a paper in it. Without this check a typo only shows up as
+    an empty web context and zero literature neighbors."""
+    rweb_file = _get_by_path(data, "research_web.rweb_file")
+    if _is_blank(rweb_file):
+        return
+    path = Path(str(rweb_file))
+    if not path.is_absolute() and project_root is not None and not path.exists():
+        path = project_root / path
+    if not path.is_file():
+        warnings.append(f"research_web.rweb_file not found: {rweb_file}")
+        return
+    from researchclaw.research_web import load as rweb_load
+    from researchclaw.research_web import validate as rweb_validate
+
+    try:
+        web = rweb_load(str(path))
+    except Exception as exc:  # noqa: BLE001 -- any parse failure is a config error
+        errors.append(f"research_web.rweb_file {rweb_file!r} does not parse: {exc}")
+        return
+    for err in rweb_validate(web):
+        errors.append(f"research_web.rweb_file {rweb_file!r}: {err}")
+    if paper_id not in web.papers:
+        errors.append(
+            f"research_web.paper_id {paper_id!r} is not a paper in {rweb_file!r} "
+            f"(known: {', '.join(sorted(web.papers)) or 'none'})"
+        )
+
+
 def validate_config(
     data: dict[str, Any],
     *,
@@ -1210,6 +1266,23 @@ def validate_config(
     kb_backend = _get_by_path(data, "knowledge_base.backend")
     if not _is_blank(kb_backend) and kb_backend not in KB_BACKENDS:
         errors.append(f"Invalid knowledge_base.backend: {kb_backend}")
+
+    paper_id = _get_by_path(data, "research_web.paper_id")
+    if not _is_blank(paper_id):
+        # It becomes a directory name under research_web.artifacts_dir, next
+        # to the shared "sources/" cache.
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", str(paper_id)):
+            errors.append(
+                f"Invalid research_web.paper_id: {paper_id!r} (use letters, "
+                "digits, '-' and '_'; it is used as a directory name)"
+            )
+        elif str(paper_id).lower() == "sources":
+            errors.append(
+                "Invalid research_web.paper_id: 'sources' is reserved for the "
+                "shared source cache directory"
+            )
+        else:
+            _check_rweb_paper(data, str(paper_id), project_root, errors, warnings)
 
     llm_wire_api = _get_by_path(data, "llm.wire_api")
     if not _is_blank(llm_wire_api) and llm_wire_api not in (
@@ -1877,6 +1950,14 @@ def _parse_quality_assessor_config(data: dict[str, Any]) -> QualityAssessorConfi
         dimensions=dimensions,
         venue_recommendation=bool(data.get("venue_recommendation", True)),
         score_history=bool(data.get("score_history", True)),
+    )
+
+
+def _parse_research_web_config(data: dict[str, Any]) -> ResearchWebConfig:
+    return ResearchWebConfig(
+        rweb_file=str(data.get("rweb_file", "") or ""),
+        paper_id=str(data.get("paper_id", "") or ""),
+        artifacts_dir=str(data.get("artifacts_dir", "artifacts") or "artifacts"),
     )
 
 

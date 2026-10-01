@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Any
 
 from researchclaw.adapters import AdapterBundle
 from researchclaw.config import RCConfig
@@ -23,6 +23,44 @@ from researchclaw.pipeline.stages import Stage, StageStatus
 from researchclaw.prompts import PromptManager
 
 logger = logging.getLogger(__name__)
+
+
+def _load_rweb_paper_context(rweb_file: str, paper_id: str) -> dict[str, Any]:
+    """Load a paper's attributes from a .rweb file.
+
+    Returns an empty dict if the file is missing or unparseable, or the
+    paper_id is not found, so callers can proceed without checking.
+    """
+    path = Path(rweb_file)
+    if not path.exists():
+        logger.warning(
+            "research_web.rweb_file %r not found; skipping rweb context", rweb_file
+        )
+        return {}
+    try:
+        from researchclaw.research_web import load as rweb_load
+
+        paper = rweb_load(str(path)).papers.get(paper_id)
+        if paper is None:
+            logger.warning(
+                "Paper %r not found in %r; skipping rweb context", paper_id, rweb_file
+            )
+            return {}
+        return dict(paper.attrs)
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "Failed to load rweb context for %r from %r", paper_id, rweb_file
+        )
+        return {}
+
+
+def _rweb_context_block(paper_id: str, attrs: dict[str, Any]) -> str:
+    """Format a .rweb paper's attrs as a markdown context block."""
+    if not attrs:
+        return ""
+    lines = [f"## Research Web Context — {paper_id}"]
+    lines += [f"- **{key}**: {val}" for key, val in attrs.items() if val not in ("", None)]
+    return "\n".join(lines)
 
 
 def _execute_topic_init(
@@ -133,6 +171,16 @@ def _execute_problem_decompose(
     prompts: PromptManager | None = None,
 ) -> StageResult:
     goal_text = _read_prior_artifact(run_dir, "goal.md") or ""
+
+    # Add this paper's attributes from the .rweb file, if configured.
+    rweb_cfg = config.research_web
+    rweb_block = ""
+    if rweb_cfg.rweb_file and rweb_cfg.paper_id:
+        rweb_block = _rweb_context_block(
+            rweb_cfg.paper_id,
+            _load_rweb_paper_context(rweb_cfg.rweb_file, rweb_cfg.paper_id),
+        )
+
     if llm is not None:
         _pm = prompts or PromptManager()
         _overlay = _get_evolution_overlay(run_dir, "problem_decompose")
@@ -140,7 +188,7 @@ def _execute_problem_decompose(
             "problem_decompose",
             evolution_overlay=_overlay,
             topic=config.research.topic,
-            goal_text=goal_text,
+            goal_text=f"{goal_text}\n\n{rweb_block}" if rweb_block else goal_text,
         )
         resp = llm.chat(
             [{"role": "user", "content": sp.user}],
@@ -148,11 +196,12 @@ def _execute_problem_decompose(
         )
         body = resp.content
     else:
+        rweb_section = f"\n{rweb_block}\n" if rweb_block else ""
         body = f"""# Problem Decomposition
 
 ## Source
 Derived from `goal.md` for topic: {config.research.topic}
-
+{rweb_section}
 ## Sub-questions
 1. Which problem settings and benchmarks define current SOTA?
 2. Which methodological gaps remain unresolved?

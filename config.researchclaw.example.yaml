@@ -34,6 +34,13 @@ openclaw_bridge:
   use_web_fetch: false
   use_browser: false
 
+# Multi-paper research web (optional). Several papers can share one codebase
+# and artifacts/ root; each gets its own stable directory.
+# research_web:
+#   paper_id: "MyPaper"            # runs write to <artifacts_dir>/<paper_id>/
+#   rweb_file: "research_web.rweb" # optional: adds this paper's attrs to problem decomposition
+#   artifacts_dir: "artifacts"
+
 llm:
   provider: "openai-compatible"
   base_url: "https://api.openai.com/v1"
