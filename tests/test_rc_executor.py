@@ -1464,6 +1464,61 @@ class TestMultiPerspectiveGenerate:
         call = fake_llm.calls[0]
         assert "RL" in call[0]["content"]
 
+    def test_existing_nonempty_perspective_is_reused_not_regenerated(
+        self, tmp_path: Path
+    ) -> None:
+        roles = {
+            "role_a": {"system": "You are A.", "user": "Do A."},
+            "role_b": {"system": "You are B.", "user": "Do B."},
+        }
+        perspectives_dir = tmp_path / "perspectives"
+        perspectives_dir.mkdir()
+        (perspectives_dir / "role_a.md").write_text(
+            "already-done perspective A", encoding="utf-8"
+        )
+        fake_llm = FakeLLMClient("freshly generated")
+        result = rc_executor._multi_perspective_generate(
+            fake_llm, roles, {}, perspectives_dir
+        )
+        # Only role_b required an LLM call.
+        assert len(fake_llm.calls) == 1
+        assert result["role_a"] == "already-done perspective A"
+        assert result["role_b"] == "freshly generated"
+        # role_a's file is untouched, not overwritten with the fake response.
+        assert (
+            perspectives_dir / "role_a.md"
+        ).read_text(encoding="utf-8") == "already-done perspective A"
+
+    def test_empty_existing_file_is_regenerated(self, tmp_path: Path) -> None:
+        roles = {"role_a": {"system": "You are A.", "user": "Do A."}}
+        perspectives_dir = tmp_path / "perspectives"
+        perspectives_dir.mkdir()
+        (perspectives_dir / "role_a.md").write_text("   \n", encoding="utf-8")
+        fake_llm = FakeLLMClient("freshly generated")
+        result = rc_executor._multi_perspective_generate(
+            fake_llm, roles, {}, perspectives_dir
+        )
+        assert len(fake_llm.calls) == 1
+        assert result["role_a"] == "freshly generated"
+
+    def test_no_llm_calls_when_all_perspectives_already_complete(
+        self, tmp_path: Path
+    ) -> None:
+        roles = {
+            "role_a": {"system": "You are A.", "user": "Do A."},
+            "role_b": {"system": "You are B.", "user": "Do B."},
+        }
+        perspectives_dir = tmp_path / "perspectives"
+        perspectives_dir.mkdir()
+        (perspectives_dir / "role_a.md").write_text("done A", encoding="utf-8")
+        (perspectives_dir / "role_b.md").write_text("done B", encoding="utf-8")
+        fake_llm = FakeLLMClient("should not be used")
+        result = rc_executor._multi_perspective_generate(
+            fake_llm, roles, {}, perspectives_dir
+        )
+        assert fake_llm.calls == []
+        assert result == {"role_a": "done A", "role_b": "done B"}
+
 
 class TestSynthesizePerspectives:
     def test_combines_perspectives(self) -> None:

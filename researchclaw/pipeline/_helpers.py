@@ -1962,6 +1962,21 @@ def _multi_perspective_generate(
     perspectives_dir.mkdir(parents=True, exist_ok=True)
     results: dict[str, str] = {}
     for role_name, role_prompts in roles.items():
+        # Resume support: a role's file is only written after its LLM call
+        # fully succeeds (an exception below skips the write), so an existing
+        # non-empty file is a complete perspective. Reuse it instead of
+        # re-spending a call, e.g. after a mid-stage failure that got partway
+        # through the role list.
+        existing_path = perspectives_dir / f"{role_name}.md"
+        if existing_path.exists():
+            existing_text = existing_path.read_text(encoding="utf-8").strip()
+            if existing_text:
+                results[role_name] = existing_text
+                logger.info(
+                    "Debate perspective '%s' already complete on disk (%d chars); "
+                    "skipping regeneration", role_name, len(existing_text),
+                )
+                continue
         try:
             system = _render(role_prompts["system"], variables)
             user = _render(role_prompts["user"], variables)
