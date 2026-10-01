@@ -67,6 +67,11 @@ class ACPClient:
     23-stage pipeline.
     """
 
+    # Agentic backend: a coding agent run as a completion engine, so its
+    # responses are checked for interactive-persona leakage (see
+    # pipeline/_helpers._degenerate_response_reason).
+    agentic = True
+
     # Track live instances for atexit cleanup (weak refs to avoid preventing GC)
     _live_instances: list[weakref.ref[ACPClient]] = []
     _atexit_registered: bool = False
@@ -123,11 +128,25 @@ class ACPClient:
         not have to remember to ask for that to be removed. Pass False only
         when the reasoning trace itself is what you want.
         """
+        from researchclaw.utils.thinking_tags import with_noninteractive_notice
+
+        system = with_noninteractive_notice(system, json_mode=json_mode)
         prompt_text = self._messages_to_prompt(messages, system=system)
         content = self._send_prompt(prompt_text)
         if strip_thinking:
             from researchclaw.utils.thinking_tags import strip_thinking_tags
             content = strip_thinking_tags(content)
+        from researchclaw.utils.thinking_tags import detect_output_style_contamination
+
+        _marker = detect_output_style_contamination(content)
+        if _marker:
+            raise RuntimeError(
+                f"acp response contaminated by an interactive output-style "
+                f"marker ({_marker!r}): the underlying agent "
+                f"({self.config.agent!r}) leaked interactive-session "
+                f"formatting into this headless call. Refusing to return "
+                f"this as research content."
+            )
         return LLMResponse(
             content=content,
             model=f"acp:{self.config.agent}",
