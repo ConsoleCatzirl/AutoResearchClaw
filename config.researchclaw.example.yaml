@@ -146,6 +146,7 @@ literature_filters:
   fetch_full_text: auto           # Stage 6 full-text download: auto (historic papers only) | always | never
   fetch_full_text_budget_sec: 300 # wall-clock cap for all of Stage 6's full-text fetching
   max_backfill_fraction: 0.4      # max share of the Stage 5 shortlist that may be keyword-backfilled
+  pool_reincorporation_min_relevance: 0.5  # min Stage 5 score for a carried-over Stage 6 card to re-enter synthesis
 
 security:
   hitl_required_stages: [5, 9, 20]

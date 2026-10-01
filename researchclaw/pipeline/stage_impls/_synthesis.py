@@ -19,6 +19,7 @@ from researchclaw.pipeline._helpers import (
     _multi_perspective_generate,
     _parse_jsonl_rows,
     _read_prior_artifact,
+    _safe_filename,
     _synthesize_perspectives,
     _utcnow_iso,
 )
@@ -26,6 +27,86 @@ from researchclaw.pipeline.stages import Stage, StageStatus
 from researchclaw.prompts import PromptManager, _render
 
 logger = logging.getLogger(__name__)
+
+# Max cards fed into the synthesis prompt as literal context. Stage 6 is
+# additive across reruns (a card is never deleted just because its source
+# fell out of the current shortlist; see _execute_knowledge_extract), so
+# cards_dir can hold more than this; _select_synthesis_cards below decides
+# which ones actually make the cut.
+_SYNTHESIS_CARDS_BUDGET = 24
+
+
+def _select_synthesis_cards(
+    run_dir: Path, cards_path: str, config: RCConfig,
+) -> tuple[list[Path], list[str], list[str], list[str]]:
+    """Choose which Stage 6 cards synthesis reads, out of a cards_dir that
+    may hold more than the current shortlist (additive pool leftovers from
+    earlier reruns).
+
+    Every card whose cite_key is in the *current* Stage 5 shortlist is
+    always included (sorted alphabetically, truncated to the budget only in
+    the unusual case where the shortlist itself exceeds it — today's
+    behavior, preserved). Remaining budget is filled with pool cards —
+    cite_keys no longer in the shortlist but still on disk — ranked by
+    their original Stage 5 relevance_score (persisted in card_scores.json
+    alongside the cards) and filtered to
+    ``literature_filters.pool_reincorporation_min_relevance``. A pool card
+    with no recorded score (e.g. it predates this feature) is treated as
+    score 0 and excluded.
+
+    Returns (selected_paths, shortlist_keys, pool_resurfaced_keys,
+    pool_gated_out_keys) — the last three for reporting in reuse_meta.json
+    and the continuity overlay, keeping "genuinely new to the shortlist"
+    distinct from "additive pool card resurfacing."
+    """
+    if not cards_path:
+        return [], [], [], []
+    all_cards = sorted(Path(cards_path).glob("*.md"))
+    if not all_cards:
+        return [], [], [], []
+
+    shortlist_raw = _read_prior_artifact(run_dir, "shortlist.jsonl") or ""
+    # Card files are named after `_safe_filename(cite_key)` (see Stage 6), so
+    # compare in that namespace or a cite_key with unusual characters would
+    # look like a pool card.
+    current_keys = {
+        _safe_filename(str(row.get("cite_key", "")).strip())
+        for row in _parse_jsonl_rows(shortlist_raw)
+        if str(row.get("cite_key", "")).strip()
+    }
+
+    scores: dict[str, float] = {}
+    scores_path = Path(cards_path).parent / "card_scores.json"
+    if scores_path.is_file():
+        try:
+            _raw_scores = json.loads(scores_path.read_text(encoding="utf-8"))
+            scores = {
+                ck: float(sc.get("relevance_score", 0.0) or 0.0)
+                for ck, sc in _raw_scores.items()
+            }
+        except (json.JSONDecodeError, OSError, AttributeError):
+            scores = {}
+
+    current_cards = [p for p in all_cards if p.stem in current_keys]
+    pool_cards = [p for p in all_cards if p.stem not in current_keys]
+
+    min_relevance = config.literature_filters.pool_reincorporation_min_relevance
+    pool_ranked = sorted(
+        pool_cards, key=lambda p: scores.get(p.stem, 0.0), reverse=True,
+    )
+    pool_eligible = [p for p in pool_ranked if scores.get(p.stem, 0.0) >= min_relevance]
+    pool_gated_out = [p.stem for p in pool_ranked if scores.get(p.stem, 0.0) < min_relevance]
+
+    remaining_budget = max(0, _SYNTHESIS_CARDS_BUDGET - len(current_cards))
+    pool_resurfaced = pool_eligible[:remaining_budget]
+
+    selected = current_cards[:_SYNTHESIS_CARDS_BUDGET] + pool_resurfaced
+    return (
+        selected,
+        [p.stem for p in current_cards],
+        [p.stem for p in pool_resurfaced],
+        pool_gated_out,
+    )
 
 
 def _execute_synthesis(
@@ -38,12 +119,10 @@ def _execute_synthesis(
     prompts: PromptManager | None = None,
 ) -> StageResult:
     cards_path = _read_prior_artifact(run_dir, "cards/") or ""
-    cards_context = ""
-    if cards_path:
-        snippets: list[str] = []
-        for path in sorted(Path(cards_path).glob("*.md"))[:24]:
-            snippets.append(path.read_text(encoding="utf-8"))
-        cards_context = "\n\n".join(snippets)
+    selected_cards, _, _, _ = _select_synthesis_cards(run_dir, cards_path, config)
+    cards_context = "\n\n".join(
+        path.read_text(encoding="utf-8") for path in selected_cards
+    )
 
     if llm is not None:
         _pm = prompts or PromptManager()

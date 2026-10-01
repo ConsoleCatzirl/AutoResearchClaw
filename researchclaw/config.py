@@ -412,6 +412,16 @@ class LiteratureFiltersConfig:
     # in screen_meta.json) rather than lower the relevance bar further.
     max_backfill_fraction: float = 0.4
 
+    # Stage 6 keeps every knowledge-extract card ever produced (additive
+    # across reruns: a source dropped from a later shortlist rerun is never
+    # deleted, only excluded from that run's shortlist). Stage 7 synthesis
+    # always includes cards for the *current* shortlist and fills any
+    # remaining budget with these additive "pool" leftovers, but only ones
+    # whose original Stage 5 relevance_score is at or above this floor.
+    # Below it, a pool card stays on disk but dormant instead of resurfacing
+    # into synthesis. A pool card with no recorded score counts as 0.
+    pool_reincorporation_min_relevance: float = 0.5
+
 
 @dataclass(frozen=True)
 class SecurityConfig:
@@ -1578,6 +1588,12 @@ def _parse_literature_filters_config(
         ),
         max_backfill_fraction=float(
             data.get("max_backfill_fraction", d.max_backfill_fraction)
+        ),
+        pool_reincorporation_min_relevance=float(
+            data.get(
+                "pool_reincorporation_min_relevance",
+                d.pool_reincorporation_min_relevance,
+            )
         ),
     )
 
