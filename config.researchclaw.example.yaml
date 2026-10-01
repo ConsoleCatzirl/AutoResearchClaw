@@ -51,6 +51,23 @@ llm:
   fallback_models:
     - "gpt-4.1"
     - "gpt-4o-mini"
+  # Optional per-stage model overrides (case-insensitive Stage enum names).
+  # The executor temporarily promotes the override to the front of the
+  # model chain for that stage's call, so fallback_models still apply.
+  # stage_models:
+  #   synthesis: "gpt-5.2"
+  #   hypothesis_gen: "gpt-5.2"
+  #
+  # Reasoning effort, provider-agnostic: OpenAI reasoning models (o3/o4-mini/
+  # gpt-5.x) get `reasoning_effort`/`reasoning.effort`, direct Anthropic gets
+  # an extended-thinking token budget (both "low"/"medium"/"high"), and
+  # claude_cli passes it straight through as `--effort` (also accepts
+  # "xhigh"/"max"). Not wired for the acp provider. Unset (default) leaves
+  # the provider/model default.
+  # reasoning_effort: "medium"
+  # stage_effort:
+  #   hypothesis_gen: "high"
+  #   knowledge_extract: "low"
   # --- MiniMax provider example (global OpenAI-compatible endpoint) ---
   # provider: "minimax-global"
   # base_url: "https://api.minimax.io/v1"
@@ -96,6 +113,9 @@ llm:
   #   # positives on dense academic prompts), retry once with this model.
   #   # Empty disables the retry.
   #   safeguard_fallback_model: "claude-opus-5-5"
+  #   # Optional per-stage overrides (case-insensitive Stage enum names).
+  #   stage_output_styles:
+  #     synthesis: "default"
 
 literature_search:
   # Stage 4 academic search backends, queried in this order.

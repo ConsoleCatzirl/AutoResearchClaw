@@ -521,3 +521,108 @@ def test_invalid_rweb_file_is_a_config_error(tmp_path: Path):
 def test_literature_filters_cross_paper_seeding_default_and_override(tmp_path: Path):
     assert _lf(tmp_path, {}).enable_cross_paper_seeding is True
     assert _lf(tmp_path, {"enable_cross_paper_seeding": False}).enable_cross_paper_seeding is False
+
+
+def test_llm_stage_models_default_is_empty(tmp_path: Path):
+    data = _valid_config_data()
+    config = RCConfig.from_dict(data, project_root=tmp_path, check_paths=False)
+
+    assert config.llm.stage_models == ()
+    assert config.llm.model_for_stage("literature_screen") is None
+
+
+def test_llm_stage_models_dict_form_parses(tmp_path: Path):
+    data = _valid_config_data()
+    data["llm"]["stage_models"] = {
+        "literature_screen": "claude-opus-5-5",
+        "knowledge_extract": "claude-opus-5-5",
+        "topic_init": "claude-haiku-4-5",
+    }
+    config = RCConfig.from_dict(data, project_root=tmp_path, check_paths=False)
+
+    assert config.llm.model_for_stage("literature_screen") == "claude-opus-5-5"
+    assert config.llm.model_for_stage("knowledge_extract") == "claude-opus-5-5"
+    assert config.llm.model_for_stage("topic_init") == "claude-haiku-4-5"
+    assert config.llm.model_for_stage("synthesis") is None
+
+
+def test_llm_stage_models_lookup_is_case_insensitive(tmp_path: Path):
+    """Stage.name is upper-case (e.g. LITERATURE_SCREEN) — the lookup
+    should match the lowercased config keys."""
+    data = _valid_config_data()
+    data["llm"]["stage_models"] = {"literature_screen": "claude-opus-5-5"}
+    config = RCConfig.from_dict(data, project_root=tmp_path, check_paths=False)
+
+    assert config.llm.model_for_stage("LITERATURE_SCREEN") == "claude-opus-5-5"
+    assert config.llm.model_for_stage("Literature_Screen") == "claude-opus-5-5"
+
+
+def test_llm_stage_models_drops_blank_entries(tmp_path: Path):
+    data = _valid_config_data()
+    data["llm"]["stage_models"] = {
+        "literature_screen": "claude-opus-5-5",
+        "": "claude-haiku-4-5",
+        "synthesis": "",
+    }
+    config = RCConfig.from_dict(data, project_root=tmp_path, check_paths=False)
+
+    names = [name for name, _ in config.llm.stage_models]
+    assert "literature_screen" in names
+    assert "" not in names
+    assert "synthesis" not in names
+
+
+def test_llm_stage_models_list_of_pairs_form(tmp_path: Path):
+    """List-of-pairs form is also accepted (useful for ordered overrides)."""
+    data = _valid_config_data()
+    data["llm"]["stage_models"] = [
+        ["literature_screen", "claude-opus-5-5"],
+        ["topic_init", "claude-haiku-4-5"],
+    ]
+    config = RCConfig.from_dict(data, project_root=tmp_path, check_paths=False)
+
+    assert config.llm.model_for_stage("literature_screen") == "claude-opus-5-5"
+    assert config.llm.model_for_stage("topic_init") == "claude-haiku-4-5"
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Per-stage reasoning-effort overrides (llm.reasoning_effort / stage_effort)
+# ──────────────────────────────────────────────────────────────────────
+
+
+def test_llm_reasoning_effort_defaults_are_empty(tmp_path: Path):
+    data = _valid_config_data()
+    config = RCConfig.from_dict(data, project_root=tmp_path, check_paths=False)
+
+    assert config.llm.reasoning_effort == ""
+    assert config.llm.stage_effort == ()
+    assert config.llm.effort_for_stage("synthesis") is None
+
+
+def test_llm_stage_effort_overrides_global_default(tmp_path: Path):
+    data = _valid_config_data()
+    data["llm"]["reasoning_effort"] = "medium"
+    data["llm"]["stage_effort"] = {"hypothesis_gen": "high"}
+    config = RCConfig.from_dict(data, project_root=tmp_path, check_paths=False)
+
+    assert config.llm.effort_for_stage("HYPOTHESIS_GEN") == "high"
+    # No stage-specific override — falls back to the global default.
+    assert config.llm.effort_for_stage("synthesis") == "medium"
+
+
+def test_llm_stage_effort_list_of_pairs_form(tmp_path: Path):
+    data = _valid_config_data()
+    data["llm"]["stage_effort"] = [["knowledge_extract", "low"]]
+    config = RCConfig.from_dict(data, project_root=tmp_path, check_paths=False)
+
+    assert config.llm.effort_for_stage("knowledge_extract") == "low"
+
+
+
+def test_llm_stage_output_styles_parse_under_claude_cli(tmp_path: Path):
+    data = _valid_config_data()
+    data["llm"]["claude_cli"] = {"stage_output_styles": {"SYNTHESIS": "default", "": "x"}}
+    config = RCConfig.from_dict(data, project_root=tmp_path, check_paths=False)
+
+    assert config.llm.output_style_for_stage("synthesis") == "default"
+    assert config.llm.output_style_for_stage("topic_init") is None

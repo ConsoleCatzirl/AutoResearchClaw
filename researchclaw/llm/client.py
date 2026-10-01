@@ -79,6 +79,7 @@ class LLMConfig:
     )
     max_tokens: int = 4096
     temperature: float = 0.7
+    reasoning_effort: str = ""
     max_retries: int = 3
     retry_base_delay: float = 2.0
     timeout_sec: int = 300
@@ -97,6 +98,10 @@ class LLMClient:
         self.config = config
         self._model_chain = [config.primary_model] + list(config.fallback_models)
         self._anthropic = None  # Will be set by from_rc_config if needed
+        # Mutable like _model_chain: a per-stage override
+        # (LlmConfig.effort_for_stage) temporarily replaces this for the
+        # duration of one stage and restores it afterwards.
+        self._reasoning_effort = config.reasoning_effort
 
     @staticmethod
     def _normalize_wire_api(wire_api: str) -> str:
@@ -163,6 +168,7 @@ class LLMClient:
             fallback_url=fallback_url,
             fallback_api_key=fallback_api_key,
             timeout_sec=getattr(rc_config.llm, "timeout_sec", 600),
+            reasoning_effort=getattr(rc_config.llm, "reasoning_effort", "") or "",
         )
         client = cls(config)
 
@@ -468,7 +474,12 @@ class LLMClient:
         # Use Anthropic adapter if configured
         if self._anthropic:
             data = self._anthropic.chat_completion(
-                model, messages, max_tokens, temperature, json_mode
+                model,
+                messages,
+                max_tokens,
+                temperature,
+                json_mode,
+                effort=self._reasoning_effort,
             )
         else:
             # Original OpenAI logic
@@ -482,8 +493,13 @@ class LLMClient:
             if "api.minimaxi.com" in self.config.base_url or "api.minimax.io" in self.config.base_url:
                 _temp = max(0.0, min(_temp, 1.0))
 
+            _is_reasoning_model = any(
+                model.startswith(prefix) for prefix in _NEW_PARAM_MODELS
+            )
             if self._normalize_wire_api(self.config.wire_api) == "responses":
                 body = self._build_responses_body(model, msgs, max_tokens, _temp)
+                if self._reasoning_effort and _is_reasoning_model:
+                    body["reasoning"] = {"effort": self._reasoning_effort}
             else:
                 body = {
                     "model": model,
@@ -493,9 +509,11 @@ class LLMClient:
                     body["temperature"] = _temp
 
                 # Use correct token parameter based on model
-                if any(model.startswith(prefix) for prefix in _NEW_PARAM_MODELS):
+                if _is_reasoning_model:
                     reasoning_min = 32768
                     body["max_completion_tokens"] = max(max_tokens, reasoning_min)
+                    if self._reasoning_effort:
+                        body["reasoning_effort"] = self._reasoning_effort
                 else:
                     body["max_tokens"] = max_tokens
 

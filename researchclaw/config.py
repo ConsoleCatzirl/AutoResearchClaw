@@ -251,6 +251,24 @@ class LlmConfig:
     api_key: str = ""
     primary_model: str = ""
     fallback_models: tuple[str, ...] = ()
+    # Per-stage model overrides as ((stage_name, model_id), ...). Stage names
+    # are lowercased Stage enum names (e.g. "literature_screen"). While a
+    # stage runs, the executor promotes the override to the front of the
+    # model chain, so fallback_models still serve as a resilience tier.
+    stage_models: tuple[tuple[str, str], ...] = ()
+    # Per-stage output-style overrides for the claude_cli provider, as
+    # ((stage_name, style), ...); configured under ``llm.claude_cli.
+    # stage_output_styles``. Unset stages use ``claude_cli.output_style``.
+    stage_output_styles: tuple[tuple[str, str], ...] = ()
+    # Provider-agnostic default reasoning effort; empty means "don't ask for
+    # extended reasoning". Translated per provider: OpenAI-style
+    # ``reasoning_effort``/``reasoning.effort`` (low/medium/high), Anthropic
+    # extended-thinking ``budget_tokens`` (low/medium/high), or claude_cli's
+    # ``--effort`` flag passed straight through (also accepts xhigh/max).
+    # Not wired for the acp provider.
+    reasoning_effort: str = ""
+    # Per-stage reasoning-effort overrides, as ((stage_name, effort), ...).
+    stage_effort: tuple[tuple[str, str], ...] = ()
     s2_api_key: str = ""
     notes: str = ""
     timeout_sec: int = 600
@@ -280,6 +298,44 @@ class LlmConfig:
     tournament_candidates: int = 3
     acp: AcpConfig = field(default_factory=AcpConfig)
     claude_cli: ClaudeCliConfig = field(default_factory=ClaudeCliConfig)
+
+    def model_for_stage(self, stage_name: str) -> str | None:
+        """Return the overridden model for *stage_name*, or None.
+
+        *stage_name* is matched case-insensitively against the keys in
+        ``stage_models``.
+        """
+        key = stage_name.lower()
+        for name, model in self.stage_models:
+            if name.lower() == key:
+                return model
+        return None
+
+    def output_style_for_stage(self, stage_name: str) -> str | None:
+        """Return the overridden output style for *stage_name*, or None.
+
+        *stage_name* is matched case-insensitively against the keys in
+        ``stage_output_styles``.
+        """
+        key = stage_name.lower()
+        for name, style in self.stage_output_styles:
+            if name.lower() == key:
+                return style
+        return None
+
+    def effort_for_stage(self, stage_name: str) -> str | None:
+        """Return the overridden reasoning effort for *stage_name*, or None.
+
+        *stage_name* is matched case-insensitively against the keys in
+        ``stage_effort``. Falls back to the global ``reasoning_effort``
+        default when the stage has no explicit override and a default is
+        set; returns None when neither is configured.
+        """
+        key = stage_name.lower()
+        for name, effort in self.stage_effort:
+            if name.lower() == key:
+                return effort
+        return self.reasoning_effort or None
 
 
 @dataclass(frozen=True)
@@ -1405,9 +1461,30 @@ def validate_config(
     )
 
 
+def _parse_stage_pairs(
+    raw: Any, *, lower_value: bool = False
+) -> tuple[tuple[str, str], ...]:
+    """Normalize a ``{stage: value}`` mapping (or ``[[stage, value], ...]``)
+    into ``((lowercased stage, value), ...)``, dropping blank entries."""
+    items = raw.items() if isinstance(raw, dict) else (raw or ())
+    pairs: list[tuple[str, str]] = []
+    for item in items:
+        if len(item) != 2:
+            continue
+        name, value = str(item[0]).strip().lower(), str(item[1]).strip()
+        if lower_value:
+            value = value.lower()
+        if name and value:
+            pairs.append((name, value))
+    return tuple(pairs)
+
+
 def _parse_llm_config(data: dict[str, Any]) -> LlmConfig:
     acp_data = data.get("acp") or {}
     cli_data = data.get("claude_cli") or {}
+    stage_models_pairs = _parse_stage_pairs(data.get("stage_models"))
+    stage_output_styles_pairs = _parse_stage_pairs(cli_data.get("stage_output_styles"))
+    stage_effort_pairs = _parse_stage_pairs(data.get("stage_effort"), lower_value=True)
     return LlmConfig(
         provider=data.get("provider", "openai-compatible"),
         base_url=data.get("base_url", ""),
@@ -1416,6 +1493,10 @@ def _parse_llm_config(data: dict[str, Any]) -> LlmConfig:
         api_key=data.get("api_key", ""),
         primary_model=data.get("primary_model", ""),
         fallback_models=tuple(data.get("fallback_models") or ()),
+        stage_models=stage_models_pairs,
+        stage_output_styles=stage_output_styles_pairs,
+        reasoning_effort=str(data.get("reasoning_effort", "") or "").strip().lower(),
+        stage_effort=stage_effort_pairs,
         s2_api_key=data.get("s2_api_key", ""),
         notes=data.get("notes", ""),
         timeout_sec=_safe_int(data.get("timeout_sec"), 600),

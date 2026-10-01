@@ -651,6 +651,41 @@ def execute_stage(
         logger.warning("LLM client creation failed: %s", _llm_exc)
         llm = None
 
+    # Per-stage overrides (model chain, claude_cli output style, reasoning
+    # effort): each is applied to the shared client for the duration of this
+    # stage and restored in the finally block below, so one client instance
+    # can serve every stage without leaking state between them.
+    _saved_model_chain: list[str] | None = None
+    if llm is not None and hasattr(llm, "_model_chain"):
+        stage_model = config.llm.model_for_stage(stage.name)
+        if stage_model:
+            _saved_model_chain = list(llm._model_chain)  # type: ignore[attr-defined]
+            llm._model_chain = [stage_model] + [  # type: ignore[attr-defined]
+                m for m in _saved_model_chain if m != stage_model
+            ]
+            logger.info(
+                "Stage %s: model override %s (fallback chain: %s)",
+                stage.name, stage_model, llm._model_chain[1:],  # type: ignore[attr-defined]
+            )
+
+    _saved_output_style: str | None = None
+    if llm is not None and hasattr(llm, "_output_style"):
+        stage_style = config.llm.output_style_for_stage(stage.name)
+        if stage_style:
+            _saved_output_style = llm._output_style  # type: ignore[attr-defined]
+            llm._output_style = stage_style  # type: ignore[attr-defined]
+            logger.info("Stage %s: output-style override %s", stage.name, stage_style)
+
+    # Works for LLMClient (OpenAI reasoning_effort / Anthropic thinking
+    # budget) and ClaudeCliClient (``--effort``); not wired for ACPClient.
+    _saved_reasoning_effort: str | None = None
+    if llm is not None and hasattr(llm, "_reasoning_effort"):
+        stage_effort = config.llm.effort_for_stage(stage.name)
+        if stage_effort:
+            _saved_reasoning_effort = llm._reasoning_effort  # type: ignore[attr-defined]
+            llm._reasoning_effort = stage_effort  # type: ignore[attr-defined]
+            logger.info("Stage %s: reasoning-effort override %s", stage.name, stage_effort)
+
     try:
         _ = advance(stage, StageStatus.PENDING, TransitionEvent.START)
         executor = _STAGE_EXECUTORS[stage]
@@ -679,6 +714,14 @@ def execute_stage(
             error=str(exc),
             decision="retry",
         )
+    finally:
+        if llm is not None:
+            if _saved_model_chain is not None:
+                llm._model_chain = _saved_model_chain  # type: ignore[attr-defined]
+            if _saved_output_style is not None:
+                llm._output_style = _saved_output_style  # type: ignore[attr-defined]
+            if _saved_reasoning_effort is not None:
+                llm._reasoning_effort = _saved_reasoning_effort  # type: ignore[attr-defined]
 
     if result.status == StageStatus.DONE:
         for output_file in _select_output_files(contract, config):

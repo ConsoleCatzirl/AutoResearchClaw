@@ -27,6 +27,29 @@ _STOP_REASON_MAP = {
     "tool_use": "tool_calls",
 }
 
+# Anthropic requires 1024 <= budget_tokens < max_tokens, so extended thinking
+# is only requested when max_tokens leaves enough room for both.
+_THINKING_TOKEN_MINIMUM = 1024
+_THINKING_TOKEN_THRESHOLD = 4096
+_EFFORT_BUDGET_DIVISOR = {"high": 2, "medium": 3, "low": 5}
+
+
+def _effort_to_thinking_budget(effort: str, max_tokens: int) -> int | None:
+    """Map a reasoning-effort label to an extended-thinking ``budget_tokens``.
+
+    Returns None (thinking stays disabled for this call) for an unrecognized
+    label or a ``max_tokens`` too small to carve a budget out of. The budget
+    is a fixed fraction of ``max_tokens`` (high 1/2, medium 1/3, low 1/5),
+    raised to Anthropic's 1024-token minimum.
+    """
+    if not effort or not max_tokens or max_tokens < _THINKING_TOKEN_THRESHOLD:
+        return None
+    divisor = _EFFORT_BUDGET_DIVISOR.get(effort)
+    if divisor is None:
+        logger.warning("Unrecognized reasoning effort %r; thinking disabled", effort)
+        return None
+    return max(int(max_tokens / divisor), _THINKING_TOKEN_MINIMUM)
+
 
 class AnthropicAdapter:
     """Adapter to call Anthropic Messages API and return OpenAI-compatible response."""
@@ -57,6 +80,7 @@ class AnthropicAdapter:
         max_tokens: int,
         temperature: float,
         json_mode: bool = False,
+        effort: str = "",
     ) -> dict[str, Any]:
         """Call Anthropic Messages API and return OpenAI-compatible response.
 
@@ -123,6 +147,15 @@ class AnthropicAdapter:
         }
         if system_msg:
             body["system"] = system_msg
+
+        # Extended thinking: `effort` is the provider-agnostic label from
+        # LlmConfig.reasoning_effort / stage_effort; Anthropic wants a token
+        # budget instead, so _effort_to_thinking_budget owns the translation.
+        budget = _effort_to_thinking_budget(effort, max_tokens)
+        if budget:
+            body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            # Thinking requires temperature == 1.0.
+            body["temperature"] = 1.0
 
         url = f"{self.base_url}/v1/messages"
         headers = {
