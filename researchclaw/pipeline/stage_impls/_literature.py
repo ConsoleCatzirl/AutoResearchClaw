@@ -688,6 +688,165 @@ def _fetch_full_text_into_cards(
                 card["source_path"] = path
 
 
+_BIB_ENTRY_START_RE = re.compile(r"(?=^@\w+\{)", re.MULTILINE)
+
+
+def _bibtex_field(entry_text: str, field: str) -> str:
+    """Value of a ``{...}`` or ``"..."`` BibTeX field, keeping nested braces
+    (``{{DNA}} repair``) intact. Only a field name at the start of a line
+    counts, so the same words inside another field's text (an abstract, say)
+    are not mistaken for it. Empty string if the field is absent."""
+    m = re.search(
+        rf"^[ \t]*{re.escape(field)}[ \t]*=[ \t]*([{{\"])",
+        entry_text, re.IGNORECASE | re.MULTILINE,
+    )
+    if not m:
+        return ""
+    start = m.end()
+    if m.group(1) == '"':
+        end = entry_text.find('"', start)
+        return entry_text[start:end].strip() if end != -1 else ""
+    depth = 1
+    for i in range(start, len(entry_text)):
+        ch = entry_text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return entry_text[start:i].strip()
+    return ""
+
+
+def _split_bibtex_entries(bib_text: str) -> dict[str, str]:
+    """Map ``cite_key -> raw entry text`` parsed from a rendered ``.bib`` file."""
+    entries: dict[str, str] = {}
+    for chunk in _BIB_ENTRY_START_RE.split(bib_text):
+        chunk = chunk.strip()
+        if not chunk.startswith("@"):
+            continue
+        m = re.match(r"@\w+\{([^,]+),", chunk)
+        if m:
+            entries[m.group(1).strip()] = chunk
+    return entries
+
+
+def _load_rweb_neighbor_sources(
+    config: RCConfig, run_dir: Path,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Pull candidate sources + extra search queries from papers that
+    `grounds`/`enables` this one in research_web.rweb.
+
+    These are real, curated, topically-relevant-by-construction sources —
+    `A grounds B` means A's formal claims are B's theoretical basis; `A
+    enables B` means A produces artifacts B requires — not a keyword guess.
+
+    Returns (candidate_dicts, extra_query_strings). Both empty (never an
+    exception) if `research_web.rweb_file`/`paper_id` are unset, the file
+    is missing, the paper isn't found in it, or no neighbor has an
+    `artifacts/` directory yet — same silent-skip convention as
+    `_load_rweb_paper_context` in `stage_impls/_topic.py`.
+    """
+    rweb_file = getattr(config.research_web, "rweb_file", "") or ""
+    paper_id = getattr(config.research_web, "paper_id", "") or ""
+    if not rweb_file or not paper_id:
+        return [], []
+
+    rweb_path = Path(rweb_file)
+    if not rweb_path.exists():
+        return [], []
+
+    try:
+        from researchclaw.research_web import load as rweb_load
+
+        web = rweb_load(str(rweb_path))
+        if paper_id not in web.papers:
+            logger.warning(
+                "rweb neighbor seeding: %r is not a paper in %r; no neighbors "
+                "seeded", paper_id, rweb_file,
+            )
+            return [], []
+        # A group on the left of an edge stands for each paper inside it.
+        neighbors = web.expand(
+            web.predecessors(paper_id, "grounds")
+            | web.predecessors(paper_id, "enables")
+        ) - {paper_id}
+    except Exception:  # noqa: BLE001
+        # Seeding is optional, but a broken web (parse error, cyclic group)
+        # silently disabling it would be invisible, so say so.
+        logger.warning(
+            "rweb neighbor seeding disabled: failed to load %r for %r",
+            rweb_file, paper_id, exc_info=True,
+        )
+        return [], []
+
+    if not neighbors:
+        return [], []
+
+    artifacts_dir = run_dir.parent
+    candidates: list[dict[str, Any]] = []
+    extra_queries: list[str] = []
+    seen_queries: set[str] = set()
+
+    for neighbor_id in sorted(neighbors):
+        neighbor_dir = artifacts_dir / neighbor_id
+        if not neighbor_dir.is_dir():
+            continue
+
+        # Prefer the already-vetted shortlist; fall back to references.bib
+        # if the neighbor hasn't reached Stage 5 yet.
+        shortlist_path = neighbor_dir / "stage-05" / "shortlist.jsonl"
+        if shortlist_path.is_file():
+            try:
+                for row in _parse_jsonl_rows(
+                    shortlist_path.read_text(encoding="utf-8")
+                ):
+                    if not isinstance(row, dict) or not row.get("title"):
+                        continue
+                    d = dict(row)
+                    d["source"] = "rweb_neighbor"
+                    d["source_paper"] = neighbor_id
+                    d["collected_at"] = _utcnow_iso()
+                    candidates.append(d)
+            except (OSError, UnicodeDecodeError):
+                pass
+        else:
+            bib_path = neighbor_dir / "stage-04" / "references.bib"
+            if bib_path.is_file():
+                try:
+                    entries = _split_bibtex_entries(
+                        bib_path.read_text(encoding="utf-8")
+                    )
+                    for cite_key, entry_text in entries.items():
+                        title = _bibtex_field(entry_text, "title")
+                        if not title:
+                            continue
+                        candidates.append({
+                            "cite_key": cite_key,
+                            "title": title,
+                            "source": "rweb_neighbor",
+                            "source_paper": neighbor_id,
+                            "collected_at": _utcnow_iso(),
+                        })
+                except (OSError, UnicodeDecodeError):
+                    pass
+
+        # Pull the neighbor's own search queries to widen this paper's net.
+        neighbor_queries_path = neighbor_dir / "stage-03" / "queries.json"
+        if neighbor_queries_path.is_file():
+            try:
+                nq = json.loads(neighbor_queries_path.read_text(encoding="utf-8"))
+                for q in nq.get("queries", []):
+                    q_norm = str(q).strip()
+                    if q_norm and q_norm.lower() not in seen_queries:
+                        seen_queries.add(q_norm.lower())
+                        extra_queries.append(q_norm)
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    return candidates, extra_queries
+
+
 def _execute_literature_collect(
     stage_dir: Path,
     run_dir: Path,
@@ -818,6 +977,28 @@ def _execute_literature_collect(
                 logger.info("Stage 4: Injected %d seminal papers from seed library", _injected)
     except Exception:  # noqa: BLE001
         logger.debug("Seminal paper injection skipped", exc_info=True)
+
+    # --- Inject candidate sources from rweb grounds/enables neighbors ---
+    if config.literature_filters.enable_cross_paper_seeding:
+        try:
+            _neighbor_candidates, _ = _load_rweb_neighbor_sources(config, run_dir)
+            if _neighbor_candidates:
+                _existing_titles = {c.get("title", "").lower() for c in candidates}
+                _injected_neighbors = 0
+                for nc in _neighbor_candidates:
+                    _title_lower = str(nc.get("title", "")).lower()
+                    if _title_lower and _title_lower not in _existing_titles:
+                        candidates.append(nc)
+                        _existing_titles.add(_title_lower)
+                        _injected_neighbors += 1
+                if _injected_neighbors:
+                    logger.info(
+                        "Stage 4: Injected %d candidate(s) from rweb "
+                        "grounds/enables neighbor papers",
+                        _injected_neighbors,
+                    )
+        except Exception:  # noqa: BLE001
+            logger.debug("rweb neighbor seeding skipped", exc_info=True)
 
     # --- Primary-source acquisition (only when the search window reaches
     # back before the public-domain cutoff, see literature/primary_sources) ---
@@ -1053,8 +1234,9 @@ def _attempt_literature_widen(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """One bounded widen-and-re-search pass for a too-thin Stage 5 screen.
 
-    Broadens the query set (`_expand_search_queries`-style broadened
-    variants of the original queries) and relaxes `year_min` toward 0 (never tightens it),
+    Broadens the query set (rweb grounds/enables neighbor queries +
+    `_expand_search_queries`-style broadened variants of the original
+    queries) and relaxes `year_min` toward 0 (never tightens it),
     re-searches via the same real-API path Stage 4 uses, dedups against
     `existing_titles`, and runs one more focused LLM screen call over just
     the new candidates. Called at most once per Stage 5 execution — no
@@ -1066,11 +1248,17 @@ def _attempt_literature_widen(
     """
     from researchclaw.literature.search import search_papers_multi_query
 
+    neighbor_candidates, neighbor_queries = (
+        _load_rweb_neighbor_sources(config, run_dir)
+        if config.literature_filters.enable_cross_paper_seeding
+        else ([], [])
+    )
+
     widened_year_min = 0 if year_min else year_min
     broadened = _expand_search_queries(original_queries, config.research.topic)
     seen_q = {q.lower() for q in original_queries}
     extra_queries: list[str] = []
-    for q in broadened:
+    for q in [*neighbor_queries, *broadened]:
         q_norm = str(q).strip()
         if q_norm and q_norm.lower() not in seen_q:
             seen_q.add(q_norm.lower())
@@ -1082,11 +1270,12 @@ def _attempt_literature_widen(
         "target": target,
         "extra_queries": extra_queries,
         "widened_year_min": widened_year_min,
+        "rweb_neighbor_candidates": len(neighbor_candidates),
         "new_candidates_fetched": 0,
         "new_candidates_accepted": 0,
     }
     if not extra_queries:
-        widen_meta["reason"] = "no additional queries available (no broadened variants)"
+        widen_meta["reason"] = "no additional queries available (no rweb neighbors, no broadened variants)"
         return [], widen_meta
 
     try:
@@ -1110,6 +1299,11 @@ def _attempt_literature_widen(
         if t and t not in new_titles_seen:
             new_titles_seen.add(t)
             deduped_new.append(c)
+    for nc in neighbor_candidates:
+        t = str(nc.get("title", "")).lower().strip()
+        if t and t not in new_titles_seen:
+            new_titles_seen.add(t)
+            deduped_new.append(nc)
 
     widen_meta["new_candidates_fetched"] = len(deduped_new)
     if not deduped_new:
@@ -1722,7 +1916,8 @@ def _execute_knowledge_extract(
             cards,
             _source_by_cite_key,
             artifacts_dir=run_dir.parent,
-            run_id=run_dir.name,
+            # A research-web paper's stable id; otherwise the run directory name.
+            run_id=config.research_web.paper_id or run_dir.name,
             budget_sec=config.literature_filters.fetch_full_text_budget_sec,
         )
 

@@ -516,3 +516,8 @@ def test_invalid_rweb_file_is_a_config_error(tmp_path: Path):
     assert any("Cycle" in e for e in cyclic.errors)
     garbage = _rweb_config(tmp_path, "paper {{{")
     assert any("does not parse" in e for e in garbage.errors)
+
+
+def test_literature_filters_cross_paper_seeding_default_and_override(tmp_path: Path):
+    assert _lf(tmp_path, {}).enable_cross_paper_seeding is True
+    assert _lf(tmp_path, {"enable_cross_paper_seeding": False}).enable_cross_paper_seeding is False

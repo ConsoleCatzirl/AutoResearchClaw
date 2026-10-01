@@ -279,6 +279,12 @@ class LiteratureFiltersConfig:
     # selected them, so canonical foundational works cannot be dropped.
     preserve_seeds: bool = False
 
+    # Seed Stage 4 candidates (and the Stage 5 widen pass's queries) from
+    # papers that `grounds`/`enables` this one in a research_web .rweb file.
+    # No-ops silently if research_web.rweb_file/paper_id are unset or the
+    # neighbor has not run yet.
+    enable_cross_paper_seeding: bool = True
+
     # Whether Stage 6 downloads each shortlisted source's full text into the
     # shared source cache (so cards can point at real text on disk, and
     # historic evidence quotes can be verified against it).
@@ -1407,6 +1413,9 @@ def _parse_literature_filters_config(
         require_abstract=bool(data.get("require_abstract", d.require_abstract)),
         seed_file=str(data.get("seed_file") or ""),
         preserve_seeds=bool(data.get("preserve_seeds", d.preserve_seeds)),
+        enable_cross_paper_seeding=bool(
+            data.get("enable_cross_paper_seeding", d.enable_cross_paper_seeding)
+        ),
         fetch_full_text=_parse_fetch_full_text(
             data.get("fetch_full_text", d.fetch_full_text)
         ),

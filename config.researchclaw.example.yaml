@@ -103,6 +103,7 @@ literature_filters:
   require_abstract: false
   seed_file: ""                   # per-project seminal-papers YAML; REPLACES the global ML default
   preserve_seeds: false           # keep every seed_file paper in the Stage 5 shortlist
+  enable_cross_paper_seeding: true  # seed from research_web grounds/enables neighbors (needs research_web.*)
   fetch_full_text: auto           # Stage 6 full-text download: auto (historic papers only) | always | never
   fetch_full_text_budget_sec: 300 # wall-clock cap for all of Stage 6's full-text fetching
   max_backfill_fraction: 0.4      # max share of the Stage 5 shortlist that may be keyword-backfilled
