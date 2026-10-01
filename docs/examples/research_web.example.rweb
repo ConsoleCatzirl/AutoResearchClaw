@@ -1,0 +1,40 @@
+# research_web.example.rweb — a small research web for a three-paper program.
+#
+# Edge types:
+#   grounds      — A's formal claims are the theoretical basis for B
+#   enables      — A produces methods/data/tools that B requires
+#   instantiates — B applies A's framework in a new domain
+#   validates    — A provides independent evidence for B's claims
+#   bounds       — A identifies where B's approximation breaks down
+#   synthesizes  — {A, B, ...} -> C: C integrates claims none of A/B makes alone
+#
+# Use with config:
+#   research_web:
+#     rweb_file: "docs/examples/research_web.example.rweb"
+#     paper_id: "Method"
+
+paper Theory {
+    title: "A Theory of X"
+    status: done
+    kind: theory
+    note: "Derives the model; states three testable predictions."
+}
+
+paper Method {
+    title: "Measuring X: A Pipeline"
+    status: in-progress
+    kind: method
+    dataset: "40 samples, 2010-2020"
+}
+
+paper Findings {
+    title: "Testing the Predictions of the Theory of X"
+    status: planned
+    kind: findings
+}
+
+group Empirical { Method, Findings }
+
+Theory grounds Method
+Method enables Findings
+Findings validates Theory [strength: strong]
