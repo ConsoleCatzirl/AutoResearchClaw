@@ -245,6 +245,61 @@ class LiteratureSearchConfig:
 
 
 @dataclass(frozen=True)
+class LiteratureFiltersConfig:
+    """Project-tunable filters and seeding applied to literature collection.
+
+    Complements ``LiteratureSearchConfig`` (which backends to query): these
+    narrow OpenAlex hits to a field, drop common noise patterns, and let a
+    project pin canonical works.
+    """
+
+    # OpenAlex concept IDs to filter `concepts.id:C123|C456`. Empty = no filter.
+    # Common IDs: Computer science=C41008148, Philosophy=C138885662,
+    # Psychology=C15744967.
+    openalex_concept_ids: tuple[str, ...] = ()
+
+    # Drop candidates whose citation_count exceeds this. On niche topics,
+    # ultra-cited papers are often cross-domain noise. None = no cap.
+    max_citation_count: int | None = None
+
+    # Drop candidates with empty/missing abstracts (cannot be screened).
+    require_abstract: bool = False
+
+    # Per-config foundational/seminal paper seed list. When set, the YAML at
+    # this path REPLACES the global researchclaw/data/seminal_papers.yaml
+    # (which is ML-domain-only and can contaminate non-ML runs by keyword
+    # substring match). Empty = use the global default. Same schema: a
+    # top-level `papers:` (or `seeds:`) list of dicts with
+    # `title, authors, year, venue, cite_key, keywords`.
+    seed_file: str = ""
+
+    # When True, all papers in seed_file are merged into the Stage 5
+    # shortlist after LLM screening, regardless of whether the screener
+    # selected them, so canonical foundational works cannot be dropped.
+    preserve_seeds: bool = False
+
+    # Whether Stage 6 downloads each shortlisted source's full text into the
+    # shared source cache (so cards can point at real text on disk, and
+    # historic evidence quotes can be verified against it).
+    #   "auto"   - only for evidence_method "historic" (needs quote checks)
+    #   "always" - for every paper
+    #   "never"  - never fetch
+    fetch_full_text: str = "auto"
+
+    # Wall-clock budget (seconds) for all of Stage 6's full-text fetching.
+    # Fetches still unfinished when it expires are abandoned; the cards are
+    # kept without a source_path.
+    fetch_full_text_budget_sec: int = 300
+
+    # Cap on how much of the final Stage 5 shortlist may be backfilled
+    # ("Supplemented...") rather than LLM-screened relevant. If the
+    # keyword_overlap>=2 backfill pool can't fill up to this fraction, Stage 5
+    # accepts a smaller-than-target shortlist (flagged `shortlist_below_target`
+    # in screen_meta.json) rather than lower the relevance bar further.
+    max_backfill_fraction: float = 0.4
+
+
+@dataclass(frozen=True)
 class SecurityConfig:
     hitl_required_stages: tuple[int, ...] = (5, 9, 20)
     allow_publish_without_approval: bool = False
@@ -897,6 +952,9 @@ class RCConfig:
     literature_search: LiteratureSearchConfig = field(
         default_factory=LiteratureSearchConfig
     )
+    literature_filters: LiteratureFiltersConfig = field(
+        default_factory=LiteratureFiltersConfig
+    )
     security: SecurityConfig = field(default_factory=SecurityConfig)
     experiment: ExperimentConfig = field(default_factory=ExperimentConfig)
     export: ExportConfig = field(default_factory=ExportConfig)
@@ -950,6 +1008,7 @@ class RCConfig:
         bridge = data.get("openclaw_bridge") or {}
         llm = data["llm"]
         literature_search = data.get("literature_search") or {}
+        literature_filters_data = data.get("literature_filters") or {}
         security = data.get("security") or {}
         experiment = data.get("experiment") or {}
         export = data.get("export") or {}
@@ -1012,6 +1071,9 @@ class RCConfig:
             ),
             llm=_parse_llm_config(llm),
             literature_search=_parse_literature_search_config(literature_search),
+            literature_filters=_parse_literature_filters_config(
+                literature_filters_data
+            ),
             security=SecurityConfig(
                 hitl_required_stages=tuple(
                     int(s) for s in security.get("hitl_required_stages", (5, 9, 20))
@@ -1242,6 +1304,48 @@ def _parse_llm_config(data: dict[str, Any]) -> LlmConfig:
             session_name=acp_data.get("session_name", "researchclaw"),
             timeout_sec=int(acp_data.get("timeout_sec", 1800)),
             max_turns=_safe_int(acp_data.get("max_turns"), 1),
+        ),
+    )
+
+
+_FETCH_FULL_TEXT_MODES = ("auto", "always", "never")
+
+
+def _parse_fetch_full_text(value: Any) -> str:
+    """Normalize ``fetch_full_text``; YAML booleans map to always/never."""
+    if value is True:
+        return "always"
+    if value is False:
+        return "never"
+    text = str(value or "auto").strip().lower()
+    return text if text in _FETCH_FULL_TEXT_MODES else "auto"
+
+
+def _parse_literature_filters_config(
+    data: dict[str, Any],
+) -> LiteratureFiltersConfig:
+    d = LiteratureFiltersConfig()
+    max_cites = data.get("max_citation_count")
+    return LiteratureFiltersConfig(
+        openalex_concept_ids=tuple(
+            str(c) for c in (data.get("openalex_concept_ids") or ())
+        ),
+        max_citation_count=int(max_cites) if max_cites is not None else None,
+        require_abstract=bool(data.get("require_abstract", d.require_abstract)),
+        seed_file=str(data.get("seed_file") or ""),
+        preserve_seeds=bool(data.get("preserve_seeds", d.preserve_seeds)),
+        fetch_full_text=_parse_fetch_full_text(
+            data.get("fetch_full_text", d.fetch_full_text)
+        ),
+        fetch_full_text_budget_sec=max(
+            1,
+            _safe_int(
+                data.get("fetch_full_text_budget_sec"),
+                d.fetch_full_text_budget_sec,
+            ),
+        ),
+        max_backfill_fraction=float(
+            data.get("max_backfill_fraction", d.max_backfill_fraction)
         ),
     )
 

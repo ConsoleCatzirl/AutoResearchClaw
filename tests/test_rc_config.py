@@ -397,3 +397,59 @@ def test_load_uses_file_parent_as_default_project_root(tmp_path: Path):
 
     assert config.project.name == "demo"
     assert config.knowledge_base.root == "docs/kb"
+
+
+# ──────────────────────────────────────────────────────────────────────
+# LiteratureFiltersConfig
+# ──────────────────────────────────────────────────────────────────────
+
+
+def _lf(tmp_path: Path, section: dict | None):
+    data = _valid_config_data()
+    if section is not None:
+        data["literature_filters"] = section
+    return RCConfig.from_dict(data, project_root=tmp_path, check_paths=False).literature_filters
+
+
+def test_literature_filters_defaults_when_section_absent(tmp_path: Path):
+    lf = _lf(tmp_path, None)
+    assert lf.openalex_concept_ids == ()
+    assert lf.max_citation_count is None
+    assert lf.require_abstract is False
+    assert lf.preserve_seeds is False
+    assert lf.max_backfill_fraction == 0.4
+
+
+def test_literature_filters_full_parse(tmp_path: Path):
+    lf = _lf(
+        tmp_path,
+        {
+            "openalex_concept_ids": ["C41008148", 12345],
+            "max_citation_count": 3000,
+            "require_abstract": True,
+            "seed_file": "seeds.yaml",
+            "preserve_seeds": True,
+            "max_backfill_fraction": 0.25,
+        },
+    )
+    assert lf.openalex_concept_ids == ("C41008148", "12345")
+    assert lf.max_citation_count == 3000
+    assert lf.require_abstract is True
+    assert (lf.seed_file, lf.preserve_seeds) == ("seeds.yaml", True)
+    assert lf.max_backfill_fraction == 0.25
+
+
+def test_literature_filters_max_citation_count_explicit_null(tmp_path: Path):
+    assert _lf(tmp_path, {"max_citation_count": None}).max_citation_count is None
+
+def test_fetch_full_text_defaults_and_parsing() -> None:
+    from researchclaw.config import _parse_literature_filters_config
+
+    d = _parse_literature_filters_config({})
+    assert d.fetch_full_text == "auto"
+    assert d.fetch_full_text_budget_sec == 300
+    assert _parse_literature_filters_config({"fetch_full_text": True}).fetch_full_text == "always"
+    assert _parse_literature_filters_config({"fetch_full_text": False}).fetch_full_text == "never"
+    assert _parse_literature_filters_config({"fetch_full_text": "NEVER"}).fetch_full_text == "never"
+    assert _parse_literature_filters_config({"fetch_full_text": "bogus"}).fetch_full_text == "auto"
+    assert _parse_literature_filters_config({"fetch_full_text_budget_sec": 0}).fetch_full_text_budget_sec == 1

@@ -89,6 +89,17 @@ literature_search:
   s2_api_key_env: "S2_API_KEY"
   s2_api_key: ""
 
+literature_filters:
+  # Filters/seeding applied to Stage 4-5 (see LiteratureFiltersConfig). All optional.
+  openalex_concept_ids: []        # e.g. ["C41008148"] (Computer science) restricts OpenAlex hits
+  max_citation_count: null        # drop ultra-cited cross-domain noise
+  require_abstract: false
+  seed_file: ""                   # per-project seminal-papers YAML; REPLACES the global ML default
+  preserve_seeds: false           # keep every seed_file paper in the Stage 5 shortlist
+  fetch_full_text: auto           # Stage 6 full-text download: auto (historic papers only) | always | never
+  fetch_full_text_budget_sec: 300 # wall-clock cap for all of Stage 6's full-text fetching
+  max_backfill_fraction: 0.4      # max share of the Stage 5 shortlist that may be keyword-backfilled
+
 security:
   hitl_required_stages: [5, 9, 20]
   allow_publish_without_approval: false
