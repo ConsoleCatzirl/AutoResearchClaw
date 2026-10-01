@@ -33,6 +33,7 @@ from researchclaw.pipeline._helpers import (
     _safe_json_loads,
     _utcnow_iso,
     _write_jsonl,
+    latest_own_version_dir,
 )
 from researchclaw.pipeline.stages import Stage, StageStatus
 from researchclaw.prompts import PromptManager
@@ -562,6 +563,79 @@ def _resolve_collect_year_min(
     return queries_year_min, None
 
 
+def _merge_previous_version_candidates(
+    run_dir: Path,
+    candidates: list[dict[str, Any]],
+    *,
+    year_min: int,
+    bibtex_entries: list[str] | None = None,
+) -> int:
+    """Merge still-valid candidates from this stage's own previous version.
+
+    ``auto_version_completed_stage`` (executor/runner) snapshots a stage's
+    prior completed output to ``stage-04_v{k}/`` before this stage
+    re-executes (manual ``--from-stage``, a rerun after a pipeline fix,
+    etc.). Those candidates already cost real API calls; one that still
+    satisfies the *current* ``year_min`` filter is still valid evidence, and
+    re-fetching it from the network would be pure waste. Reused candidates
+    are tagged ``reused_from_previous_version: True`` so downstream stages
+    and a human reviewer can tell freshly-fetched evidence from
+    carried-forward evidence. A candidate excluded by the current filter
+    (e.g. a tightened year_min) is deliberately NOT reused — only a
+    *widened* or unchanged filter should let old candidates back in.
+    Returns the number of candidates reused.
+    """
+    prev_dir = latest_own_version_dir(run_dir, int(Stage.LITERATURE_COLLECT))
+    if prev_dir is None:
+        return 0
+    prev_file = prev_dir / "candidates.jsonl"
+    if not prev_file.is_file():
+        return 0
+    try:
+        prev_candidates = _parse_jsonl_rows(prev_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return 0
+
+    existing_keys = {str(c.get("title", "")).strip().lower() for c in candidates}
+    existing_keys |= {
+        str(c.get("doi", "")).strip().lower() for c in candidates if c.get("doi")
+    }
+
+    prev_bib_by_key: dict[str, str] = {}
+    if bibtex_entries is not None:
+        prev_bib_file = prev_dir / "references.bib"
+        if prev_bib_file.is_file():
+            prev_bib_by_key = _split_bibtex_entries(
+                prev_bib_file.read_text(encoding="utf-8")
+            )
+
+    reused = 0
+    for c in prev_candidates:
+        if not isinstance(c, dict):
+            continue
+        title_key = str(c.get("title", "")).strip().lower()
+        doi_key = str(c.get("doi", "")).strip().lower()
+        if not title_key or title_key in existing_keys or (
+            doi_key and doi_key in existing_keys
+        ):
+            continue
+        year = c.get("year")
+        if year_min and (not isinstance(year, int) or year < year_min):
+            continue
+        reused_c = dict(c)
+        reused_c["reused_from_previous_version"] = True
+        candidates.append(reused_c)
+        existing_keys.add(title_key)
+        if doi_key:
+            existing_keys.add(doi_key)
+        reused += 1
+        if bibtex_entries is not None:
+            ck = c.get("cite_key", "")
+            if ck and ck in prev_bib_by_key:
+                bibtex_entries.append(prev_bib_by_key[ck])
+    return reused
+
+
 def _apply_post_collect_filters(
     papers: list[Any], lf: Any,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
@@ -866,6 +940,40 @@ def _execute_literature_collect(
     # An explicit null means "no year filter" (0), same as in the plan.
     year_min: int = queries_data.get("year_min", 2020) or 0
 
+    # On a rerun (this stage's own previous version exists, e.g. a
+    # re-collect after hand-adding queries for a specific gap), front-load queries that are new since that
+    # previous version. search_papers_multi_query() processes queries in
+    # strict list order, and Semantic Scholar's circuit breaker
+    # (literature/semantic_scholar.py) can trip and stay OPEN for the rest
+    # of a run once several 429s land — a query appended at the end of a
+    # long list (as a hand-edit naturally is) is the most likely to lose
+    # S2 coverage entirely, exactly backwards from the queries a targeted
+    # rerun cares most about. Reordering doesn't change which queries run,
+    # only which get first crack at a healthy circuit.
+    _prev_collect_dir = latest_own_version_dir(run_dir, int(Stage.LITERATURE_COLLECT))
+    if _prev_collect_dir is not None:
+        # What the previous run actually searched is recorded in its
+        # search_meta.json (Stage 4 itself does not write queries.json).
+        _prev_meta_path = _prev_collect_dir / "search_meta.json"
+        _prev_meta = (
+            _safe_json_loads(_prev_meta_path.read_text(encoding="utf-8"), {})
+            if _prev_meta_path.is_file() else {}
+        )
+        _prev_queries = set(
+            _prev_meta.get("queries_used", []) if isinstance(_prev_meta, dict) else []
+        )
+        if _prev_queries:
+            _new_queries = [q for q in queries if q not in _prev_queries]
+            _old_queries = [q for q in queries if q in _prev_queries]
+            if _new_queries:
+                logger.info(
+                    "Stage 4: front-loading %d new quer%s ahead of %d "
+                    "carried-over quer%s from the previous version",
+                    len(_new_queries), "y" if len(_new_queries) == 1 else "ies",
+                    len(_old_queries), "y" if len(_old_queries) == 1 else "ies",
+                )
+                queries = _new_queries + _old_queries
+
     # Reconcile year_min with search_plan.yaml. The plan is the
     # human-editable artifact: if someone post-edits filters.min_year there
     # (or the LLM produces a plan whose year_min differs from queries.json
@@ -1149,6 +1257,25 @@ def _execute_literature_collect(
                 "web-search augmentation) — zero candidates found."
             ),
             evidence_refs=("stage-04/search_meta.json",),
+        )
+
+    # --- Reuse candidates from this stage's own previous version, if any ---
+    # If auto_version_completed_stage() snapshotted a prior completed run of
+    # THIS stage (e.g. a manual --from-stage rerun), its candidates.jsonl is
+    # sitting in stage-04_v{k}/. Those candidates already cost real API
+    # calls to fetch; a candidate that still satisfies the *current*
+    # year_min filter is still valid evidence and re-fetching it from
+    # scratch would be pure waste. Only merge candidates that pass the
+    # current filter — a source excluded by design (e.g. a tightened
+    # year_min) must not sneak back in via the reuse path.
+    reused_count = _merge_previous_version_candidates(
+        run_dir, candidates, year_min=year_min, bibtex_entries=bibtex_entries
+    )
+    if reused_count:
+        logger.info(
+            "Stage 4: Reused %d candidate(s) from this stage's previous "
+            "version (still valid under year_min=%s)",
+            reused_count, year_min,
         )
 
     # Write candidates
